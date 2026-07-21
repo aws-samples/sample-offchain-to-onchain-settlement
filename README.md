@@ -1,5 +1,7 @@
 # Bridging financial messaging systems to digital asset settlement  
 
+**Authored by: Simon Goldberg and David Dornseifer**
+
 > This sample is part of the [AWS Digital Asset Samples](https://aws-samples.github.io/aws-digital-asset-samples/) collection.
 
 A hybrid off-chain/on-chain settlement system that bridges traditional financial messages (SWIFT, ISO 20022, etc.) to blockchain token operations, using AWS for ingestion/signing/storage and Chainlink Runtime Environment (CRE) for orchestration and decentralized execution.
