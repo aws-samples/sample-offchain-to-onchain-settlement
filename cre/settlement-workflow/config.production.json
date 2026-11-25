@@ -1,5 +1,5 @@
 {
-  "schedule": "*/10 * * * * *",
+  "schedule": "*/30 * * * * *",
   "awsApiBase": "https://<api-id>.execute-api.us-east-1.amazonaws.com/prod",
   "receiverAddress": "0x<SettlementConsumerAddress>",
   "chainSelector": 16015286601757825753,

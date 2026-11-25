@@ -200,7 +200,7 @@ EOF
 # Update CRE config with deployed contract address
 cat > cre/settlement-workflow/config.staging.json << EOF
 {
-  "schedule": "*/10 * * * * *",
+  "schedule": "*/30 * * * * *",
   "awsApiBase": "$API_BASE",
   "receiverAddress": "$SETTLEMENT_CONSUMER",
   "chainSelector": 16015286601757825753,

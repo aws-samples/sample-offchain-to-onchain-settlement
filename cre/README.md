@@ -17,7 +17,7 @@ cre/
 
 ## How It Works
 
-1. **Cron Trigger**: Workflow runs on schedule (default: every 10 seconds)
+1. **Cron Trigger**: Workflow runs on schedule (default: every 30 seconds — CRE minimum)
 2. **Fetch Pending**: Calls `GET /instructions/pending` on AWS API
 3. **Encode Report**: Converts CSI + signature into ABI-encoded report
 4. **Submit On-Chain**: Sends report via KeystoneForwarder to SettlementConsumer
@@ -45,7 +45,7 @@ production-settings:
 
 ```json
 {
-  "schedule": "*/10 * * * * *",
+  "schedule": "*/30 * * * * *",
   "awsApiBase": "https://<api-id>.execute-api.us-east-1.amazonaws.com/prod",
   "receiverAddress": "0x<SettlementConsumerAddress>",
   "chainSelector": 16015286601757825753,

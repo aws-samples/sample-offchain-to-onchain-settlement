@@ -7,7 +7,7 @@ CRE workflow that polls AWS for pending settlement instructions and submits them
 ```
 ┌─────────────┐     ┌─────────────┐     ┌──────────────────┐     ┌────────────────────┐
 │ Cron Trigger│────▶│ Fetch       │────▶│ Encode Report    │────▶│ Submit via         │
-│ (every 10s) │     │ Pending CSIs│     │ (CSI + signature)│     │ KeystoneForwarder  │
+│ (every 30s) │     │ Pending CSIs│     │ (CSI + signature)│     │ KeystoneForwarder  │
 └─────────────┘     └─────────────┘     └──────────────────┘     └────────────────────┘
                                                                           │
                     ┌─────────────┐                                       │
@@ -22,7 +22,7 @@ Edit `config.staging.json` before running:
 
 ```json
 {
-  "schedule": "*/10 * * * * *",
+  "schedule": "*/30 * * * * *",
   "awsApiBase": "https://<api-id>.execute-api.us-east-1.amazonaws.com/prod",
   "receiverAddress": "0x<SettlementConsumerAddress>",
   "chainSelector": 16015286601757825753,

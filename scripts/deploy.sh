@@ -93,7 +93,7 @@ EOF
 
 cat > cre/settlement-workflow/config.staging.json << EOF
 {
-  "schedule": "*/10 * * * * *",
+  "schedule": "*/30 * * * * *",
   "awsApiBase": "$API_BASE",
   "receiverAddress": "$SETTLEMENT_CONSUMER",
   "chainSelector": $CHAIN_SELECTOR,
@@ -105,7 +105,7 @@ EOF
 
 cat > cre/settlement-workflow/config.production.json << EOF
 {
-  "schedule": "*/10 * * * * *",
+  "schedule": "*/30 * * * * *",
   "awsApiBase": "$API_BASE",
   "receiverAddress": "$SETTLEMENT_CONSUMER",
   "chainSelector": $CHAIN_SELECTOR,
