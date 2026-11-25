@@ -12,9 +12,20 @@ const INTENTS: { value: Intent; label: string; desc: string; from: string; to: s
   { value: 'BURN_ONLY', label: 'Burn Only', desc: 'Redemption/withdrawal - tokens exit system', from: '0x1234567890123456789012345678901234567890', to: ZERO_ADDRESS },
 ];
 
-const generateRawMessage = (intent: Intent, from: string, to: string, amount = '0') => {
-  const msgId = `MSG-${Date.now()}`;
-  const now = new Date().toISOString();
+const escapeXml = (v: string) =>
+  v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+const newMsgMeta = () => ({ msgId: `MSG-${Date.now()}`, createdAt: new Date().toISOString() });
+
+const generateRawMessage = (
+  intent: Intent,
+  from: string,
+  to: string,
+  amount = '0',
+  reference = '',
+  meta = newMsgMeta(),
+) => {
+  const { msgId, createdAt: now } = meta;
   const msgType = intent === 'MINT_ONLY' ? 'pacs.009' : intent === 'BURN_ONLY' ? 'pacs.009' : 'pacs.008';
   return `<?xml version="1.0"?>
 <Document xmlns="urn:iso:std:iso:20022:tech:xsd:${msgType}">
@@ -26,19 +37,14 @@ const generateRawMessage = (intent: Intent, from: string, to: string, amount = '
     </GrpHdr>
     <CdtTrfTxInf>
       <PmtId><InstrId>${msgId}</InstrId></PmtId>
-      <Amt><InstdAmt Ccy="TOKEN">${amount}</InstdAmt></Amt>
-      <Dbtr><Id>${from}</Id></Dbtr>
-      <Cdtr><Id>${to}</Id></Cdtr>
+      <Amt><InstdAmt Ccy="TOKEN">${escapeXml(amount || '0')}</InstdAmt></Amt>
+      <Dbtr><Id>${escapeXml(from)}</Id></Dbtr>
+      <Cdtr><Id>${escapeXml(to)}</Id></Cdtr>${reference ? `
+      <RmtInf><Ustrd>${escapeXml(reference)}</Ustrd></RmtInf>` : ''}
     </CdtTrfTxInf>
   </FIToFICstmrCdtTrf>
 </Document>`;
 };
-
-const DEFAULT_INITIAL_RAW_MESSAGE = generateRawMessage(
-  'MINT_ONLY',
-  ZERO_ADDRESS,
-  '0x1234567890123456789012345678901234567890',
-);
 
 export const CreateInstruction = () => {
   const navigate = useNavigate();
@@ -46,8 +52,11 @@ export const CreateInstruction = () => {
   const settings = get();
   const mutation = useCreateInstruction();
 
+  const [msgMeta, setMsgMeta] = useState(newMsgMeta);
+  // Once the user hand-edits the raw message, stop auto-regenerating it.
+  const [rawEdited, setRawEdited] = useState(false);
   const [form, setForm] = useState({
-    rawMessage: DEFAULT_INITIAL_RAW_MESSAGE,
+    rawMessage: generateRawMessage('MINT_ONLY', ZERO_ADDRESS, '0x1234567890123456789012345678901234567890', '0', '', msgMeta),
     asset: settings.tokenAddress || '',
     amount: '',
     amountUnit: 'eth',
@@ -59,9 +68,21 @@ export const CreateInstruction = () => {
   });
   const [result, setResult] = useState<InstructionResponse | null>(null);
 
+  type FormState = typeof form;
+  const updateForm = (patch: Partial<FormState>, meta = msgMeta, edited = rawEdited) => {
+    setForm(f => {
+      const next = { ...f, ...patch };
+      if (!edited) {
+        next.rawMessage = generateRawMessage(next.intent, next.fromParty, next.toParty, next.amount, next.reference, meta);
+      }
+      return next;
+    });
+  };
+
   const handleIntentChange = (intent: Intent) => {
     const config = INTENTS.find(i => i.value === intent)!;
-    setForm(f => ({ ...f, intent, fromParty: config.from, toParty: config.to, rawMessage: generateRawMessage(intent, config.from, config.to, f.amount || '0') }));
+    setRawEdited(false);
+    updateForm({ intent, fromParty: config.from, toParty: config.to }, msgMeta, false);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -97,7 +118,7 @@ export const CreateInstruction = () => {
             </div>
             <div className="flex gap-4">
               <Button onClick={() => navigate(`/instructions/${result.instruction.instructionId}`)}>View Details</Button>
-              <Button variant="secondary" onClick={() => { setResult(null); setForm(f => ({ ...f, rawMessage: '', reference: '' })); }}>Create Another</Button>
+              <Button variant="secondary" onClick={() => { const meta = newMsgMeta(); setMsgMeta(meta); setRawEdited(false); setResult(null); updateForm({ reference: '' }, meta, false); }}>Create Another</Button>
             </div>
           </div>
         </Card>
@@ -140,19 +161,19 @@ cd cre{'\n'}cre workflow simulate settlement-workflow --target staging-settings 
               placeholder="0x..." pattern="^0x[a-fA-F0-9]{40}$" required />
             <div className="flex gap-2">
               <div className="flex-1">
-                <Input label="Amount" type="number" step="any" value={form.amount} onChange={e => setForm(f => ({ ...f, amount: e.target.value }))} required />
+                <Input label="Amount" type="number" step="any" value={form.amount} onChange={e => updateForm({ amount: e.target.value })} required />
               </div>
               <div className="w-24">
                 <Select label="Unit" value={form.amountUnit} onChange={e => setForm(f => ({ ...f, amountUnit: e.target.value }))}
                   options={[{ value: 'eth', label: 'Tokens' }, { value: 'wei', label: 'Base Units' }]} />
               </div>
             </div>
-            <Input label="From Party" value={form.fromParty} onChange={e => setForm(f => ({ ...f, fromParty: e.target.value }))}
+            <Input label="From Party" value={form.fromParty} onChange={e => updateForm({ fromParty: e.target.value })}
               placeholder="0x..." pattern="^0x[a-fA-F0-9]{40}$" required disabled={form.intent === 'MINT_ONLY'} />
-            <Input label="To Party" value={form.toParty} onChange={e => setForm(f => ({ ...f, toParty: e.target.value }))}
+            <Input label="To Party" value={form.toParty} onChange={e => updateForm({ toParty: e.target.value })}
               placeholder="0x..." pattern="^0x[a-fA-F0-9]{40}$" required disabled={form.intent === 'BURN_ONLY'} />
             <Input label="Chain ID" value={form.chainId} onChange={e => setForm(f => ({ ...f, chainId: e.target.value }))} required />
-            <Input label="Reference (optional)" value={form.reference} onChange={e => setForm(f => ({ ...f, reference: e.target.value }))} />
+            <Input label="Reference (optional)" value={form.reference} onChange={e => updateForm({ reference: e.target.value })} />
           </div>
         </Card>
 
@@ -160,7 +181,7 @@ cd cre{'\n'}cre workflow simulate settlement-workflow --target staging-settings 
           <p className="text-sm text-gray-500 mb-3">
             Sample ISO 20022 format shown below. Any financial messaging format can be used.
           </p>
-          <Textarea label="Settlement Message" value={form.rawMessage} onChange={e => setForm(f => ({ ...f, rawMessage: e.target.value }))}
+          <Textarea label="Settlement Message" value={form.rawMessage} onChange={e => { setRawEdited(true); setForm(f => ({ ...f, rawMessage: e.target.value })); }}
             rows={12} placeholder="Message identifier for this settlement..." required />
         </Card>
 
