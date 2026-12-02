@@ -557,7 +557,18 @@ func checkExecuted(runtime cre.Runtime, logger *slog.Logger, attempts int, evmCl
 	})
 	if err != nil {
 		logger.Warn("Receipt unavailable, falling back to executed() read", "error", err)
-		return readExecutedWithRetry(runtime, logger, attempts, evmClient, receiver, instructionId)
+		settled, readErr := readExecutedWithRetry(runtime, logger, attempts, evmClient, receiver, instructionId)
+		if readErr != nil {
+			return false, readErr
+		}
+		if !settled {
+			// The receipt not being visible means the node is behind our
+			// tx, so a false executed() read from that same stale view
+			// proves nothing. Treat as unknown; the caller defers and the
+			// next run's pre-submit check resolves it.
+			return false, fmt.Errorf("receipt not found and executed() still false; outcome unknown")
+		}
+		return true, nil
 	}
 	return receiptShowsExecuted(receipt, receiver, instructionId), nil
 }
