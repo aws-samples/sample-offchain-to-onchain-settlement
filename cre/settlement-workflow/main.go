@@ -37,6 +37,20 @@ type Config struct {
 	ChainId         uint64 `json:"chainId"`
 	GasLimit        uint64 `json:"gasLimit"`
 	WorkflowRunId   string `json:"workflowRunId"`
+	// RpcMaxAttempts bounds retries of read-only EVM RPC calls (receipt
+	// lookups, executed() reads). Load-balanced RPC endpoints can route
+	// consecutive calls to backends at different heights, so a call made
+	// right after a write may transiently miss the tx. Defaults to 5.
+	RpcMaxAttempts int `json:"rpcMaxAttempts"`
+}
+
+const defaultRpcMaxAttempts = 5
+
+func (c *Config) rpcAttempts() int {
+	if c.RpcMaxAttempts > 0 {
+		return c.RpcMaxAttempts
+	}
+	return defaultRpcMaxAttempts
 }
 
 // PendingResponse matches GET /instructions/pending.
@@ -110,6 +124,9 @@ type Result struct {
 	Processed int `json:"processed"`
 	Succeeded int `json:"succeeded"`
 	Failed    int `json:"failed"`
+	// Deferred instructions hit transient RPC errors with an ambiguous
+	// outcome; they are left PENDING so the next cron run retries them.
+	Deferred int `json:"deferred"`
 }
 
 func InitWorkflow(config *Config, logger *slog.Logger, secretsProvider cre.SecretsProvider) (cre.Workflow[*Config], error) {
@@ -231,6 +248,7 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 	if config.GasLimit > 0 {
 		gasConfig = &evm.GasConfig{GasLimit: config.GasLimit}
 	}
+	rpcAttempts := config.rpcAttempts()
 
 	for _, item := range pending.Pending {
 		result.Processed++
@@ -295,6 +313,36 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 			continue
 		}
 
+		// Idempotency guard: a previous run may have landed the tx but failed
+		// to observe it (e.g. receipt lookup hit a lagging RPC backend). Check
+		// on-chain state before submitting again so we don't produce a
+		// spurious ALREADY_EXECUTED revert / FAILED status.
+		alreadyExecuted, err := readExecutedWithRetry(runtime, logger, rpcAttempts, evmClient, receiver, csi.InstructionId)
+		if err != nil {
+			logger.Warn("Pre-submit executed() check failed; deferring to next run",
+				"instructionId", instruction.InstructionId, "error", err)
+			result.Deferred++
+			continue
+		}
+		if alreadyExecuted {
+			logger.Info("Instruction already executed on-chain; reporting CONFIRMED",
+				"instructionId", instruction.InstructionId)
+			if err := sendStatus(runtime, client, apiKey, &StatusConfig{
+				AwsApiBase:    config.AwsApiBase,
+				InstructionId: instruction.InstructionId,
+				Status:        "CONFIRMED",
+				WorkflowRunId: config.WorkflowRunId,
+				ChainId:       instruction.ChainId,
+				Reason:        "ALREADY_EXECUTED_ONCHAIN",
+			}); err != nil {
+				logger.Error("Failed to report CONFIRMED status", "instructionId", instruction.InstructionId, "error", err)
+				result.Deferred++
+				continue
+			}
+			result.Succeeded++
+			continue
+		}
+
 		logger.Info("Generating DON report...")
 		reportPromise := runtime.GenerateReport(&cre.ReportRequest{
 			EncodedPayload: reportBytes,
@@ -330,18 +378,14 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 		})
 		resp, err := writePromise.Await()
 		if err != nil {
-			logger.Error("Write report failed", "error", err)
-			if statusErr := sendStatus(runtime, client, apiKey, &StatusConfig{
-				AwsApiBase:    config.AwsApiBase,
-				InstructionId: instruction.InstructionId,
-				Status:        "FAILED",
-				WorkflowRunId: config.WorkflowRunId,
-				ChainId:       instruction.ChainId,
-				Reason:        err.Error(),
-			}); statusErr != nil {
-				logger.Error("Failed to report FAILED status", "instructionId", instruction.InstructionId, "error", statusErr)
-			}
-			result.Failed++
+			// WriteReport is not retried in-run: the tx may have been
+			// broadcast even though the reply was lost. Leave the
+			// instruction PENDING; the next run's executed() pre-check
+			// either confirms it or resubmits. The contract's
+			// ALREADY_EXECUTED / EXPIRED guards bound any resubmission.
+			logger.Warn("Write report failed (possibly transient RPC); deferring to next run",
+				"instructionId", instruction.InstructionId, "error", err)
+			result.Deferred++
 			continue
 		}
 
@@ -378,24 +422,36 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 		// The KeystoneForwarder wraps onReport in try/catch, so the tx
 		// always succeeds even when the inner call reverts. We must read
 		// the executed(instructionId) mapping to confirm.
-		executedOnChain, verifyErr := checkExecuted(runtime, evmClient, receiver, csi.InstructionId, resp.TxHash)
+		executedOnChain, verifyErr := checkExecuted(runtime, logger, rpcAttempts, evmClient, receiver, csi.InstructionId, resp.TxHash)
 		if verifyErr != nil {
-			logger.Error("On-chain verification failed", "instructionId", instruction.InstructionId, "error", verifyErr)
-			if statusErr := sendStatus(runtime, client, apiKey, &StatusConfig{
-				AwsApiBase:    config.AwsApiBase,
-				InstructionId: instruction.InstructionId,
-				Status:        "FAILED",
-				WorkflowRunId: config.WorkflowRunId,
-				ChainId:       instruction.ChainId,
-				TxHash:        txHash,
-				Reason:        fmt.Sprintf("on-chain verification error: %s", verifyErr),
-			}); statusErr != nil {
-				logger.Error("Failed to report FAILED status", "instructionId", instruction.InstructionId, "error", statusErr)
-			}
-			result.Failed++
+			// Outcome unknown (RPC never returned the receipt or state).
+			// Don't mark FAILED — the tx may have succeeded. Leave PENDING
+			// so the next run's executed() pre-check resolves it.
+			logger.Warn("On-chain verification inconclusive; deferring to next run",
+				"instructionId", instruction.InstructionId, "txHash", txHash, "error", verifyErr)
+			result.Deferred++
 			continue
 		}
 		if !executedOnChain {
+			// A revert may just mean another tx already settled this
+			// instruction (e.g. an overlapping cron run submitted it too →
+			// ALREADY_EXECUTED). Check state before reporting FAILED, or we
+			// can overwrite the winning run's CONFIRMED status.
+			settled, readErr := readExecutedWithRetry(runtime, logger, rpcAttempts, evmClient, receiver, csi.InstructionId)
+			if readErr != nil {
+				logger.Warn("Receiver reverted but executed() check failed; deferring to next run",
+					"instructionId", instruction.InstructionId, "txHash", txHash, "error", readErr)
+				result.Deferred++
+				continue
+			}
+			if settled {
+				// The tx that actually settled it reports CONFIRMED with its
+				// own txHash; don't post anything that could clobber that.
+				logger.Warn("Duplicate submission reverted; instruction already settled by another tx",
+					"instructionId", instruction.InstructionId, "duplicateTxHash", txHash)
+				result.Succeeded++
+				continue
+			}
 			logger.Error("Settlement reverted on-chain (forwarder caught revert)",
 				"txHash", txHash,
 				"instructionId", instruction.InstructionId)
@@ -429,7 +485,7 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 			TxHash:        txHash,
 		}); err != nil {
 			logger.Error("Failed to report CONFIRMED status", "instructionId", instruction.InstructionId, "error", err)
-			result.Failed++
+			result.Deferred++
 			continue
 		}
 		result.Succeeded++
@@ -478,22 +534,36 @@ func writeReportFailed(resp *evm.WriteReportReply) (bool, string) {
 	return false, ""
 }
 
-func checkExecuted(runtime cre.Runtime, evmClient *evm.Client, receiver common.Address, instructionId [32]byte, txHash []byte) (bool, error) {
+func checkExecuted(runtime cre.Runtime, logger *slog.Logger, attempts int, evmClient *evm.Client, receiver common.Address, instructionId [32]byte, txHash []byte) (bool, error) {
 	// Check the transaction receipt for a SettlementExecuted event
 	// matching our instructionId. This avoids read-after-write timing
 	// issues that occur when querying contract state immediately after
 	// the tx is mined.
-	settlementExecutedTopic := crypto.Keccak256([]byte("SettlementExecuted(bytes32,bytes32,address,address,address,uint256,uint8)"))
-
-	resp, err := evmClient.GetTransactionReceipt(runtime, &evm.GetTransactionReceiptRequest{
-		Hash: txHash,
-	}).Await()
+	//
+	// Behind a load balancer the receipt lookup can hit a backend that
+	// hasn't imported the block yet (error or nil receipt), so retry it.
+	// If it never shows up, fall back to reading executed(instructionId).
+	receipt, err := withRetry(logger, "GetTransactionReceipt", attempts, func() (*evm.Receipt, error) {
+		resp, err := evmClient.GetTransactionReceipt(runtime, &evm.GetTransactionReceiptRequest{
+			Hash: txHash,
+		}).Await()
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil || resp.Receipt == nil {
+			return nil, fmt.Errorf("receipt not found yet")
+		}
+		return resp.Receipt, nil
+	})
 	if err != nil {
-		return false, fmt.Errorf("GetTransactionReceipt failed: %w", err)
+		logger.Warn("Receipt unavailable, falling back to executed() read", "error", err)
+		return readExecutedWithRetry(runtime, logger, attempts, evmClient, receiver, instructionId)
 	}
-	if resp.Receipt == nil {
-		return false, fmt.Errorf("receipt is nil")
-	}
+	return receiptShowsExecuted(receipt, receiver, instructionId), nil
+}
+
+func receiptShowsExecuted(receipt *evm.Receipt, receiver common.Address, instructionId [32]byte) bool {
+	settlementExecutedTopic := crypto.Keccak256([]byte("SettlementExecuted(bytes32,bytes32,address,address,address,uint256,uint8)"))
 
 	receiverBytes := receiver.Bytes()
 	// The KeystoneForwarder wraps onReport in try/catch, so the outer tx
@@ -507,13 +577,13 @@ func checkExecuted(runtime cre.Runtime, evmClient *evm.Client, receiver common.A
 	// emits on success.
 
 	foundReceiverLog := false
-	for _, log := range resp.Receipt.Logs {
+	for _, log := range receipt.Logs {
 		// Primary check: full topic matching (works in deployed DON)
 		if len(log.Topics) >= 2 &&
 			bytes.Equal(log.Address, receiverBytes) &&
 			bytes.Equal(log.Topics[0], settlementExecutedTopic) &&
 			bytes.Equal(log.Topics[1], instructionId[:]) {
-			return true, nil
+			return true
 		}
 		// Fallback: if topics are empty (simulation), the presence of any
 		// log from the receiver contract means _settle() ran to completion
@@ -523,7 +593,7 @@ func checkExecuted(runtime cre.Runtime, evmClient *evm.Client, receiver common.A
 			foundReceiverLog = true
 		}
 	}
-	return foundReceiverLog, nil
+	return foundReceiverLog
 }
 
 func sendStatus(runtime cre.Runtime, client *http.Client, apiKey string, cfg *StatusConfig) error {
@@ -586,6 +656,51 @@ func toCSI(instruction Instruction) (CanonicalSettlementInstruction, error) {
 		ChainId:       chainId,
 		Nonce:         nonce,
 	}, nil
+}
+
+// withRetry runs fn up to attempts times, returning the first success.
+// No sleep between attempts: each capability call is a fresh round-trip
+// through the DON, and against a load-balanced RPC a retry usually lands on
+// a different (or caught-up) backend.
+func withRetry[T any](logger *slog.Logger, op string, attempts int, fn func() (T, error)) (T, error) {
+	var zero T
+	var lastErr error
+	for i := 1; i <= attempts; i++ {
+		v, err := fn()
+		if err == nil {
+			return v, nil
+		}
+		lastErr = err
+		logger.Warn("RPC call failed, retrying", "op", op, "attempt", i, "maxAttempts", attempts, "error", err)
+	}
+	return zero, fmt.Errorf("%s failed after %d attempts: %w", op, attempts, lastErr)
+}
+
+var executedSelector = crypto.Keccak256([]byte("executed(bytes32)"))[:4]
+
+// readExecuted reads SettlementConsumer.executed(instructionId) at the latest block.
+func readExecuted(runtime cre.Runtime, evmClient *evm.Client, receiver common.Address, instructionId [32]byte) (bool, error) {
+	data := make([]byte, 0, 36)
+	data = append(data, executedSelector...)
+	data = append(data, instructionId[:]...)
+	reply, err := evmClient.CallContract(runtime, &evm.CallContractRequest{
+		Call: &evm.CallMsg{To: receiver.Bytes(), Data: data},
+	}).Await()
+	if err != nil {
+		return false, fmt.Errorf("CallContract executed(): %w", err)
+	}
+	// Empty data is what a lagging/misrouted node returns for a contract it
+	// doesn't know about yet; treat as transient so it gets retried.
+	if reply == nil || len(reply.Data) != 32 {
+		return false, fmt.Errorf("unexpected executed() return length %d", len(reply.GetData()))
+	}
+	return new(big.Int).SetBytes(reply.Data).Sign() != 0, nil
+}
+
+func readExecutedWithRetry(runtime cre.Runtime, logger *slog.Logger, attempts int, evmClient *evm.Client, receiver common.Address, instructionId [32]byte) (bool, error) {
+	return withRetry(logger, "executed()", attempts, func() (bool, error) {
+		return readExecuted(runtime, evmClient, receiver, instructionId)
+	})
 }
 
 func parseIntent(intent string) (uint8, error) {
