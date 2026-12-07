@@ -127,6 +127,10 @@ type Result struct {
 	// Deferred instructions hit transient RPC errors with an ambiguous
 	// outcome; they are left PENDING so the next cron run retries them.
 	Deferred int `json:"deferred"`
+	// AlreadySettled instructions were found executed on-chain by another
+	// tx (an earlier run, or an overlapping execution's duplicate). Succeeded
+	// counts only instructions settled by this execution's own tx.
+	AlreadySettled int `json:"alreadySettled"`
 }
 
 func InitWorkflow(config *Config, logger *slog.Logger, secretsProvider cre.SecretsProvider) (cre.Workflow[*Config], error) {
@@ -339,7 +343,7 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 				result.Deferred++
 				continue
 			}
-			result.Succeeded++
+			result.AlreadySettled++
 			continue
 		}
 
@@ -445,11 +449,27 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 				continue
 			}
 			if settled {
-				// The tx that actually settled it reports CONFIRMED with its
-				// own txHash; don't post anything that could clobber that.
+				// Post CONFIRMED ourselves: the execution whose tx won may have
+				// been canceled before it could report (seen in simulation
+				// when the next cron tick cancels the previous run). Omit
+				// txHash — ours is the reverted duplicate, not the settling
+				// tx. If the winner already reported, its txHash is kept in
+				// the audit table.
 				logger.Warn("Duplicate submission reverted; instruction already settled by another tx",
 					"instructionId", instruction.InstructionId, "duplicateTxHash", txHash)
-				result.Succeeded++
+				if err := sendStatus(runtime, client, apiKey, &StatusConfig{
+					AwsApiBase:    config.AwsApiBase,
+					InstructionId: instruction.InstructionId,
+					Status:        "CONFIRMED",
+					WorkflowRunId: config.WorkflowRunId,
+					ChainId:       instruction.ChainId,
+					Reason:        "ALREADY_EXECUTED_ONCHAIN",
+				}); err != nil {
+					logger.Error("Failed to report CONFIRMED status", "instructionId", instruction.InstructionId, "error", err)
+					result.Deferred++
+					continue
+				}
+				result.AlreadySettled++
 				continue
 			}
 			logger.Error("Settlement reverted on-chain (forwarder caught revert)",
