@@ -18,6 +18,9 @@ class SettlementStack(Stack):
 
         verifying_contract = self.node.try_get_context("verifyingContract") or "0x0000000000000000000000000000000000000000"
         allowed_chain_id = self.node.try_get_context("chainId") or "11155111"
+        # Optional Solana network (see non-evm-deployments/solana). Empty = disabled.
+        solana_chain_id = self.node.try_get_context("solanaChainId") or ""
+        solana_program_id = self.node.try_get_context("solanaProgramId") or ""
 
         signer_key = kms.Key(
             self,
@@ -90,6 +93,8 @@ class SettlementStack(Stack):
                 "VERIFYING_CONTRACT": verifying_contract,
                 "STATUS_INDEX": "status-index",
                 "ALLOWED_CHAIN_ID": str(allowed_chain_id),
+                "SOLANA_CHAIN_ID": str(solana_chain_id),
+                "SOLANA_PROGRAM_ID": str(solana_program_id),
             },
         )
 

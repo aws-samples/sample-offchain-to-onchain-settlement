@@ -6,7 +6,7 @@ import time
 from typing import Any, Dict, Tuple
 
 import boto3
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
@@ -20,6 +20,14 @@ from csi import (
     validate_intent,
 )
 from kms_signer import KmsSigner
+from solana_csi import (
+    U64_MAX,
+    decode_pubkey,
+    derive_instruction_id_solana,
+    hash_typed_data_solana,
+    to_dict_solana,
+    typed_data_payload_solana,
+)
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 BYTES32_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
@@ -32,6 +40,9 @@ KMS_KEY_ID = os.environ.get("KMS_KEY_ID")
 VERIFYING_CONTRACT = os.environ.get("VERIFYING_CONTRACT", "0x0000000000000000000000000000000000000000")
 STATUS_INDEX = os.environ.get("STATUS_INDEX", "status-index")
 ALLOWED_CHAIN_ID = os.environ.get("ALLOWED_CHAIN_ID")
+# Optional Solana network. When both are unset, behavior is EVM-only as before.
+SOLANA_CHAIN_ID = os.environ.get("SOLANA_CHAIN_ID") or None
+SOLANA_PROGRAM_ID = os.environ.get("SOLANA_PROGRAM_ID") or None
 
 if not (INSTRUCTIONS_TABLE and IDEMPOTENCY_TABLE and AUDIT_TABLE and RAW_BUCKET and KMS_KEY_ID):
     raise RuntimeError("Missing required environment variables for AWS integration")
@@ -160,7 +171,102 @@ def _record_to_response(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_solana_chain(payload: Dict[str, Any]) -> bool:
+    if not (SOLANA_CHAIN_ID and SOLANA_PROGRAM_ID):
+        return False
+    try:
+        return _require_uint(payload.get("chainId"), "chainId") == int(SOLANA_CHAIN_ID)
+    except (ValueError, TypeError):
+        return False
+
+
+def _parse_times(payload: Dict[str, Any]) -> Tuple[int, int]:
+    created_at = payload.get("createdAt")
+    expiry = payload.get("expiry")
+    expiry_seconds = payload.get("expirySeconds", 3600)
+
+    now = int(time.time())
+    created_at = _require_uint(created_at if created_at is not None else now, "createdAt")
+    if expiry is None:
+        expiry = created_at + _require_uint(expiry_seconds, "expirySeconds")
+    expiry = _require_uint(expiry, "expiry")
+    if expiry <= created_at:
+        raise ValueError("expiry must be greater than createdAt")
+    return created_at, expiry
+
+
+def _post_messages_solana(payload: Dict[str, Any]) -> Dict[str, Any]:
+    raw_bytes = _normalize_raw_message(payload.get("rawMessage"))
+    message_digest = keccak256(raw_bytes)
+
+    asset = decode_pubkey(payload.get("asset", ""), "asset")
+    amount = _require_uint(payload.get("amount"), "amount")
+    if amount > U64_MAX:
+        raise ValueError("amount exceeds u64 for Solana SPL tokens")
+    from_party = decode_pubkey(payload.get("fromParty", ""), "fromParty")
+    to_party = decode_pubkey(payload.get("toParty", ""), "toParty")
+    value_time = _require_uint(payload.get("valueTime"), "valueTime")
+    intent = validate_intent(payload.get("intent"))
+    chain_id = int(SOLANA_CHAIN_ID)
+
+    reference = payload.get("reference", "")
+    nonce = _nonce_from_reference(reference)
+    created_at, expiry = _parse_times(payload)
+    if max(value_time, created_at, expiry) > U64_MAX:
+        raise ValueError("timestamps must fit in u64")
+
+    idempotency = idempotency_key(
+        message_digest,
+        asset.hex(),
+        amount,
+        from_party.hex(),
+        to_party.hex(),
+        value_time,
+        intent,
+        chain_id,
+        reference or "",
+    )
+    idempotency_hex = "0x" + idempotency.hex()
+    existing = _fetch_existing_by_idempotency(idempotency_hex)
+    if existing:
+        return _record_to_response(existing)
+
+    fields = {
+        "message_digest": message_digest,
+        "asset": asset,
+        "amount": amount,
+        "from_party": from_party,
+        "to_party": to_party,
+        "value_time": value_time,
+        "created_at": created_at,
+        "expiry": expiry,
+        "intent": intent,
+        "chain_id": chain_id,
+        "nonce": nonce,
+    }
+    fields["instruction_id"] = derive_instruction_id_solana(
+        message_digest, asset, amount, from_party, to_party, value_time,
+        intent, chain_id, created_at, expiry, nonce,
+    )
+
+    program_id = decode_pubkey(SOLANA_PROGRAM_ID, "SOLANA_PROGRAM_ID")
+    digest = hash_typed_data_solana(fields, program_id)
+    signature = _signer.sign_digest(digest)
+    return _persist_instruction(
+        idempotency_hex,
+        fields["instruction_id"],
+        message_digest,
+        raw_bytes,
+        to_dict_solana(fields, payload.get("intent")),
+        typed_data_payload_solana(fields, program_id),
+        signature,
+    )
+
+
 def _post_messages(payload: Dict[str, Any]) -> Dict[str, Any]:
+    if _is_solana_chain(payload):
+        return _post_messages_solana(payload)
+
     raw_message = payload.get("rawMessage")
     raw_bytes = _normalize_raw_message(raw_message)
     message_digest = keccak256(raw_bytes)
@@ -178,17 +284,7 @@ def _post_messages(payload: Dict[str, Any]) -> Dict[str, Any]:
     reference = payload.get("reference", "")
     nonce = _nonce_from_reference(reference)
 
-    created_at = payload.get("createdAt")
-    expiry = payload.get("expiry")
-    expiry_seconds = payload.get("expirySeconds", 3600)
-
-    now = int(time.time())
-    created_at = _require_uint(created_at if created_at is not None else now, "createdAt")
-    if expiry is None:
-        expiry = created_at + _require_uint(expiry_seconds, "expirySeconds")
-    expiry = _require_uint(expiry, "expiry")
-    if expiry <= created_at:
-        raise ValueError("expiry must be greater than createdAt")
+    created_at, expiry = _parse_times(payload)
 
     idempotency = idempotency_key(
         message_digest,
@@ -239,14 +335,26 @@ def _post_messages(payload: Dict[str, Any]) -> Dict[str, Any]:
     typed_data = typed_data_payload(csi, VERIFYING_CONTRACT)
     digest = hash_typed_data(csi, chain_id, VERIFYING_CONTRACT)
     signature = _signer.sign_digest(digest)
+    return _persist_instruction(
+        idempotency_hex, instruction_id, message_digest, raw_bytes, csi.to_dict(), typed_data, signature
+    )
 
+
+def _persist_instruction(
+    idempotency_hex: str,
+    instruction_id: bytes,
+    message_digest: bytes,
+    raw_bytes: bytes,
+    instruction_map: Dict[str, Any],
+    typed_data: Dict[str, Any],
+    signature: Dict[str, Any],
+) -> Dict[str, Any]:
     message_digest_hex = "0x" + message_digest.hex()
     raw_key = f"raw/{message_digest_hex}.txt"
     _s3.put_object(Bucket=RAW_BUCKET, Key=raw_key, Body=raw_bytes)
 
     instruction_id_hex = "0x" + instruction_id.hex()
     now = int(time.time())
-    instruction_map = csi.to_dict()
 
     record = {
         "instructionId": instruction_id_hex,
@@ -308,11 +416,14 @@ def _post_messages(payload: Dict[str, Any]) -> Dict[str, Any]:
     return _record_to_response(record)
 
 
-def _get_pending() -> Dict[str, Any]:
-    response = _instructions_table.query(
-        IndexName=STATUS_INDEX,
-        KeyConditionExpression=Key("status").eq("PENDING"),
-    )
+def _get_pending(chain_id: int | None = None) -> Dict[str, Any]:
+    query = {
+        "IndexName": STATUS_INDEX,
+        "KeyConditionExpression": Key("status").eq("PENDING"),
+    }
+    if chain_id is not None:
+        query["FilterExpression"] = Attr("instruction.chainId").eq(chain_id)
+    response = _instructions_table.query(**query)
     items = response.get("Items", [])
     return {"pending": [_record_to_response(item) for item in items]}
 
@@ -358,7 +469,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         if method == "POST" and path == "/messages":
             return _json_response(201, _post_messages(payload))
         if method == "GET" and path == "/instructions/pending":
-            return _json_response(200, _get_pending())
+            chain_filter = (event.get("queryStringParameters") or {}).get("chainId")
+            if chain_filter is not None:
+                chain_filter = _require_uint(chain_filter, "chainId")
+            return _json_response(200, _get_pending(chain_filter))
         if method == "GET" and path == "/instructions":
             return _json_response(200, _get_all_instructions())
         if method == "POST" and path.startswith("/instructions/") and path.endswith("/status"):
