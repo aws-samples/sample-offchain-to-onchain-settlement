@@ -5,6 +5,25 @@ builds a **Canonical Settlement Instruction (CSI)** and signs it with the **same
 secp256k1 key**. A Chainlink CRE workflow delivers it through the Solana keystone-forwarder to
 an Anchor program that verifies the signature and mints/burns SPL tokens.
 
+### Stage, then settle
+
+A CSI plus its signature is 298 bytes. That does not fit in a CRE Solana report: CRE caps the
+raw report at 265 bytes, about 120 of which are payload, and Solana caps a transaction at
+1,232 bytes. Measured on devnet, the one-step design hit both limits. So settlement has two steps:
+
+```
+POST /messages ─► Lambda: KMS secp256k1 signs the CSI ─► Lambda: `stage(csi, sig)` tx, fee paid by a KMS Ed25519 key
+                                                              │  (program verifies the KMS signature, stores the CSI in a Staged PDA)
+CRE cron ─► GET /instructions/pending ─► report = 32-byte instructionId ─► forwarder ─► on_report
+                                                              (re-runs every check, mints/burns, closes Staged)
+```
+
+Think of the Staged PDA as DynamoDB on Solana. Staging moves no value and anyone may call it,
+because the KMS signature is what authorizes the content. Only `on_report`, which only the
+forwarder can call, settles. The trust model is the same as on EVM: the KMS signer decides
+*what* settles, and the Chainlink DON decides *when*. The Ed25519 key only pays transaction
+fees and Staged rent. No private key exists outside KMS.
+
 The settlement semantics, intents, idempotency and security invariants match
 [`contracts/SettlementConsumer.sol`](../../contracts/SettlementConsumer.sol).
 
@@ -26,6 +45,7 @@ solana/
 | Concern | EVM (Sepolia) | Solana (Devnet) |
 |---|---|---|
 | Receiver | `SettlementConsumer.onReport` | `settlement::on_report` (CPI from keystone-forwarder) |
+| Report payload | ABI-encoded CSI + signature | 32-byte instruction ID (CSI pre-staged via `stage`) |
 | Forwarder check | `msg.sender == forwarder` | `forwarder_authority` signer == `config.forwarder_authority` |
 | Signer allowlist | `KeyRegistry.isSigner` | `config.signers` (max 8, 20-byte KMS-derived addresses) |
 | Signature check | `ecrecover` over EIP-712 digest | `secp256k1_recover` + keccak over EIP-712-style digest |
@@ -34,9 +54,11 @@ solana/
 | Asset / parties | ERC-20 address / EOAs | SPL mint / wallet owners (base58) |
 | Mint/burn authority | `Token.minter` = consumer | `authority` PDA = mint authority + Token-2022 permanent delegate |
 
-Checks in `on_report` run in the same order as `_settle`: `CHAIN_ID`, `EXPIRED`, `EXPIRY_ORDER`,
-`ASSET_ZERO`, `ALREADY_EXECUTED`, `INTENT_INVALID`, `INSTRUCTION_ID`, `SIG_V`/`SIG_S` (low-s),
-`SIGNER_UNAUTHORIZED`.
+Both `stage` and `on_report` run the checks in the same order as `_settle`: `CHAIN_ID`,
+`EXPIRED`, `EXPIRY_ORDER`, `ASSET_ZERO`, `ALREADY_EXECUTED`, `INTENT_INVALID`, `INSTRUCTION_ID`,
+`SIG_V`/`SIG_S` (low-s), `SIGNER_UNAUTHORIZED`. Because settlement re-checks everything, a
+signer removed after staging cannot settle. A re-delivered report fails with `ALREADY_EXECUTED`,
+and a report for an ID that was never staged fails with `NOT_STAGED`.
 
 ### Solana-specific design notes
 
@@ -53,6 +75,9 @@ Checks in `on_report` run in the same order as `_settle`: `CHAIN_ID`, `EXPIRED`,
   program-owned `vault` PDA. Keep it funded (`VAULT_FUNDING_SOL`). If someone pre-funds an
   `Executed` address with lamports, the program allocates and assigns it instead of calling
   `create_account`, so this kind of griefing cannot block a settlement.
+- **Staged rent:** the stager pays rent for each Staged PDA (about 0.003 SOL). On settlement the
+  account is closed into the vault, which helps fund `Executed` rent. If a staged CSI expires
+  unsettled, anyone can call `close_expired` to reclaim its rent.
 - **Token accounts:** parties need a token account for the mint before settlement. The program
   checks `owner == party && mint == asset`. `scripts/initialize.ts` creates ATAs for
   `SOLANA_DEMO_OWNERS`.
@@ -69,7 +94,14 @@ Checks in `on_report` run in the same order as `_settle`: `CHAIN_ID`, `EXPIRED`,
 The Lambda routes on `chainId`. When the stack is deployed with `solanaChainId` and
 `solanaProgramId` CDK context (the deploy script sets both), a `POST /messages` with
 `chainId=16423721717087811551` and base58 `asset`/`fromParty`/`toParty` is signed with the
-Solana digest. Every other `chainId` takes the unchanged EVM path.
+Solana digest, then staged on-chain. The response includes `stage`, which is one of
+`SUBMITTED` (plus `stageTx`), `STAGED`, `SETTLED` or `FAILED`. Staging is idempotent:
+re-POSTing the same message retries a failed stage. Every other `chainId` takes the unchanged
+EVM path.
+
+The Lambda reaches Solana through `SOLANA_RPC_URL`. It defaults to the public
+`https://api.devnet.solana.com` and can be changed with the `solanaRpcUrl` CDK context. Don't put
+a keyed RPC URL there, because Lambda environment variables are stored in plaintext.
 
 ```json
 {
@@ -109,7 +141,8 @@ The script:
 2. Initializes the config: the KMS signer and the forwarder authority PDA derived from
    `SOLANA_FORWARDER_PROGRAM`/`SOLANA_FORWARDER_STATE`.
 3. Funds the vault and creates the mint and token accounts.
-4. Redeploys the AWS stack with Solana enabled. The EVM settings are kept.
+4. Redeploys the AWS stack with Solana enabled. The EVM settings are kept. This creates the
+   KMS Ed25519 stager key. The script then funds its address with `STAGER_FUNDING_SOL`.
 5. Writes `cre/.env`, `cre/project.yaml` and `cre/settlement-workflow/config.*.json`.
 
 The default forwarder values in `.env-sample` point to CRE's **simulator mock forwarder**. For a
@@ -129,6 +162,8 @@ graph. The workflow uses the same status semantics as the EVM workflow:
 
 - It checks `Executed` before submitting. If the account exists, it reports `CONFIRMED`
   (`ALREADY_EXECUTED_ONCHAIN`).
+- It submits only staged instructions. Unstaged ones are deferred. If an instruction is still
+  unstaged after its expiry, it reports `FAILED` (`EXPIRED_UNSTAGED`).
 - A failed transaction is re-checked. If another transaction already settled the instruction,
   it reports `CONFIRMED`. Otherwise it reports `FAILED`.
 - Aborted transactions, inconclusive reads and lost replies are deferred to the next run.

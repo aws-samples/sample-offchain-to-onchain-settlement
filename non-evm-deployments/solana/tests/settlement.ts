@@ -10,7 +10,14 @@ import {
   getAssociatedTokenAddressSync,
   getMintLen,
 } from "@solana/spl-token";
-import { ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import { expect } from "chai";
 import fixture from "./fixtures/signed_csi.json";
 import { Settlement } from "../target/types/settlement";
@@ -54,20 +61,43 @@ describe("settlement", () => {
   const vault = pda(Buffer.from("vault"));
   const authority = pda(Buffer.from("authority"));
   const executedPda = (id: Buffer) => pda(Buffer.from("executed"), id);
+  const stagedPda = (id: Buffer) => pda(Buffer.from("staged"), id);
   const ata = (owner: PublicKey) => getAssociatedTokenAddressSync(mint.publicKey, owner, false, TOKEN_2022_PROGRAM_ID);
   const balance = async (owner: PublicKey) =>
     (await getAccount(conn, ata(owner), "confirmed", TOKEN_2022_PROGRAM_ID)).amount;
 
   let cuNonce = 0;
-  async function submit(csi: Csi, signature: Buffer, fa: Keypair = forwarderAuthority) {
+  const stageDiscriminator = Buffer.from(program.idl.instructions.find((i) => i.name === "stage")!.discriminator);
+
+  // Same bytes the AWS Lambda sends: discriminator || Borsh(csi, signature).
+  async function stage(csi: Csi, signature: Buffer) {
+    const ix = new TransactionInstruction({
+      programId: program.programId,
+      keys: [
+        { pubkey: payer.publicKey, isSigner: true, isWritable: true },
+        { pubkey: config, isSigner: false, isWritable: false },
+        { pubkey: stagedPda(csi.instructionId), isSigner: false, isWritable: true },
+        { pubkey: executedPda(csi.instructionId), isSigner: false, isWritable: false },
+        { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      ],
+      data: Buffer.concat([stageDiscriminator, encodeReport(csi, signature)]),
+    });
+    return provider.sendAndConfirm(
+      new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 200_000 + cuNonce++ }), ix),
+    );
+  }
+
+  // The CRE report is just the 32-byte instruction ID.
+  async function report(csi: Csi, fa: Keypair = forwarderAuthority) {
     const needsFrom = csi.intent !== INTENT.MINT_ONLY;
     const needsTo = csi.intent !== INTENT.BURN_ONLY;
     return program.methods
-      .onReport(Buffer.alloc(0), encodeReport(csi, signature))
+      .onReport(Buffer.alloc(0), csi.instructionId)
       .accountsPartial({
         forwarderState,
         forwarderAuthority: fa.publicKey,
         config,
+        staged: stagedPda(csi.instructionId),
         executed: executedPda(csi.instructionId),
         vault,
         mint: mint.publicKey,
@@ -78,9 +108,15 @@ describe("settlement", () => {
         systemProgram: SystemProgram.programId,
       })
       // Unique CU limit per call so resubmissions are distinct transactions.
-      .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 + cuNonce++ })])
+      // CRE caps Solana writes at 300k CU; unique limit per call keeps resubmissions distinct.
+      .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 299_000 + cuNonce++ })])
       .signers([fa])
       .rpc({ commitment: "confirmed" }); // balances are read at "confirmed"
+  }
+
+  async function submit(csi: Csi, signature: Buffer, fa: Keypair = forwarderAuthority) {
+    await stage(csi, signature);
+    return report(csi, fa);
   }
 
   const signFor = (csi: Csi, key = signerKey) => sign(hashTypedData(csi, program.programId), key);
@@ -175,6 +211,8 @@ describe("settlement", () => {
     const executed = await conn.getAccountInfo(executedPda(csi.instructionId), "confirmed");
     expect(executed?.owner.equals(program.programId)).to.equal(true);
     expect(executed!.data.subarray(8, 40).equals(csi.instructionId)).to.equal(true);
+    // Staged rent was reclaimed into the vault.
+    expect(await conn.getAccountInfo(stagedPda(csi.instructionId), "confirmed")).to.equal(null);
   });
 
   it("BURN_AND_MINT moves value from fromParty to toParty", async () => {
@@ -208,8 +246,42 @@ describe("settlement", () => {
     const csi = mintCsi("replay-1");
     const sig = signFor(csi);
     await submit(csi, sig);
-    await expectError(submit(csi, sig), "AlreadyExecuted");
+    await expectError(report(csi), "AlreadyExecuted"); // re-delivered CRE report
+    await expectError(stage(csi, sig), "AlreadyExecuted"); // re-staging an executed CSI
     expect(await balance(alice.publicKey)).to.equal(4_000n);
+  });
+
+  it("on_report fails for an instruction that was never staged", async () => {
+    await expectError(report(mintCsi("unstaged-1")), "NotStaged");
+  });
+
+  it("stage is idempotent per instruction ID (second stage fails, first still settles)", async () => {
+    const csi = mintCsi("double-stage-1", 3n);
+    const sig = signFor(csi);
+    await stage(csi, sig);
+    await expectError(stage(csi, sig), "already in use");
+    await report(csi);
+    expect(await balance(alice.publicKey)).to.equal(4_003n);
+  });
+
+  it("close_expired reclaims a stale staged CSI only after expiry", async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const csi = mintCsi("stale-1", 1n, { createdAt: now - 10n, expiry: now + 2n });
+    await stage(csi, signFor(csi));
+    const close = () =>
+      program.methods.closeExpired().accountsPartial({ config, staged: stagedPda(csi.instructionId), vault }).rpc();
+    await expectError(close(), "NotExpired");
+    // The validator clock trails wall time slightly; retry until it passes expiry.
+    for (let i = 0; ; i++) {
+      await new Promise((r) => setTimeout(r, 2_000));
+      try {
+        await close();
+        break;
+      } catch (e) {
+        if (i >= 15 || !String(JSON.stringify((e as { logs?: string[] }).logs ?? [])).includes("NotExpired")) throw e;
+      }
+    }
+    expect(await conn.getAccountInfo(stagedPda(csi.instructionId), "confirmed")).to.equal(null);
   });
 
   it("forwarder_only", async () => {
@@ -258,7 +330,7 @@ describe("settlement", () => {
       ),
     );
     await submit(csi, signFor(csi));
-    expect(await balance(alice.publicKey)).to.equal(4_007n);
+    expect(await balance(alice.publicKey)).to.equal(4_010n);
   });
 
   it("supports signer rotation (admin only)", async () => {
@@ -274,7 +346,12 @@ describe("settlement", () => {
     const rotated = mintCsi("rotate-1", 1n);
     await submit(rotated, signFor(rotated, newKey));
 
+    // Staged before removal, settled after: the removal is honored at settlement.
+    const pending = mintCsi("rotate-pending", 1n);
+    await stage(pending, signFor(pending, newKey));
+
     await program.methods.removeSigner(newAddr).accountsPartial({ config, admin: payer.publicKey }).rpc();
+    await expectError(report(pending), "SignerUnauthorized");
     const after = mintCsi("rotate-2", 1n);
     await expectError(submit(after, signFor(after, newKey)), "SignerUnauthorized");
   });

@@ -91,7 +91,7 @@ async function main() {
   }
 
   // Parties must hold a token account for the mint before settlement (the receiver has no payer).
-  for (const owner of (process.env.SOLANA_DEMO_OWNERS ?? payer.publicKey.toBase58()).split(",").filter(Boolean)) {
+  for (const owner of (process.env.SOLANA_DEMO_OWNERS || payer.publicKey.toBase58()).split(",").filter(Boolean)) {
     await createAssociatedTokenAccountIdempotent(connection, payer, mint, new PublicKey(owner.trim()), {}, TOKEN_2022_PROGRAM_ID);
   }
 

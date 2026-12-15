@@ -207,7 +207,7 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 	attempts := config.rpcAttempts()
 	computeLimit := config.ComputeLimit
 	if computeLimit == 0 {
-		computeLimit = 400_000
+		computeLimit = 300_000
 	}
 
 	for _, item := range pending.Pending {
@@ -250,12 +250,8 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 			fail("", err.Error())
 			continue
 		}
-		payload, err := encodeSettlementReport(csi, item.Signature)
-		if err != nil {
-			fail("", err.Error())
-			continue
-		}
 		executed := executedPDA(accts.Program, csi.InstructionId)
+		staged := stagedPDA(accts.Program, csi.InstructionId)
 
 		// Idempotency guard (same as EVM executed() pre-check).
 		already, err := readExecutedWithRetry(runtime, logger, attempts, solClient, executed, accts.Program)
@@ -269,9 +265,28 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 			continue
 		}
 
+		// The CSI must be staged on-chain by the AWS Lambda; the report carries only its ID.
+		isStaged, err := withRetry(logger, "staged account", attempts, func() (bool, error) {
+			return readProgramOwned(runtime, solClient, staged, accts.Program)
+		})
+		if err != nil {
+			logger.Warn("Staged check failed; deferring", "instructionId", in.InstructionId, "error", err)
+			result.Deferred++
+			continue
+		}
+		if !isStaged {
+			if uint64(runtime.Now().Unix()) > csi.Expiry {
+				fail("", "EXPIRED_UNSTAGED")
+			} else {
+				logger.Warn("Instruction not staged yet; deferring", "instructionId", in.InstructionId)
+				result.Deferred++
+			}
+			continue
+		}
+
 		metas := remainingAccounts(accts, csi)
 		report, err := runtime.GenerateReport(&cre.ReportRequest{
-			EncodedPayload: encodeForwarderReport(accountsHash(metas), payload),
+			EncodedPayload: encodeForwarderReport(accountsHash(metas), csi.InstructionId[:]),
 			EncoderName:    "solana",
 			SigningAlgo:    "ecdsa",
 			HashingAlgo:    "keccak256",
@@ -313,7 +328,7 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 			case readErr != nil:
 				logger.Warn("Tx failed but executed check failed; deferring", "instructionId", in.InstructionId, "error", readErr)
 				result.Deferred++
-			case settled:
+			case settled || isAlreadyExecutedFailure(reason):
 				logger.Warn("Duplicate submission failed; already settled", "instructionId", in.InstructionId, "duplicateTxHash", txHash)
 				confirmed("", "ALREADY_EXECUTED_ONCHAIN", &result.AlreadySettled)
 			case resp.GetTxStatus() == solana.TxStatus_TX_STATUS_ABORTED:
@@ -328,7 +343,7 @@ func onCronTrigger(config *Config, runtime cre.Runtime, trigger *cron.Payload) (
 
 		// Confirm the Executed PDA is visible; if not, the outcome is unknown → defer.
 		if _, err := withRetry(logger, "executed visible", attempts, func() (bool, error) {
-			ok, err := readExecuted(runtime, solClient, executed, accts.Program)
+			ok, err := readProgramOwned(runtime, solClient, executed, accts.Program)
 			if err == nil && !ok {
 				err = fmt.Errorf("executed account not visible yet")
 			}
@@ -371,16 +386,21 @@ func writeReportFailed(resp *solana.WriteReportReply) (bool, string) {
 
 // readExecuted reports whether the Executed PDA exists and is owned by the
 // program (a pre-funded, system-owned PDA does not count as executed).
-func readExecuted(runtime cre.Runtime, client *solana.Client, executed, program Pubkey) (bool, error) {
+// readProgramOwned reports whether account exists and is owned by program
+// (an Executed PDA => settled; a Staged PDA => ready to settle).
+func readProgramOwned(runtime cre.Runtime, client *solana.Client, account, program Pubkey) (bool, error) {
 	reply, err := client.GetAccountInfoWithOpts(runtime, &solana.GetAccountInfoWithOptsRequest{
-		Account: executed[:],
+		Account: account[:],
 		Opts: &solana.GetAccountInfoOpts{
 			Encoding:   solana.EncodingType_ENCODING_TYPE_BASE64,
 			Commitment: solana.CommitmentType_COMMITMENT_TYPE_CONFIRMED,
 		},
 	}).Await()
+	if isAccountNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
-		return false, fmt.Errorf("GetAccountInfo executed: %w", err)
+		return false, fmt.Errorf("GetAccountInfo: %w", err)
 	}
 	if reply == nil || reply.Value == nil {
 		return false, nil
@@ -390,7 +410,7 @@ func readExecuted(runtime cre.Runtime, client *solana.Client, executed, program 
 
 func readExecutedWithRetry(runtime cre.Runtime, logger *slog.Logger, attempts int, client *solana.Client, executed, program Pubkey) (bool, error) {
 	return withRetry(logger, "executed account", attempts, func() (bool, error) {
-		return readExecuted(runtime, client, executed, program)
+		return readProgramOwned(runtime, client, executed, program)
 	})
 }
 

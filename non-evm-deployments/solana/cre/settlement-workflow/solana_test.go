@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"encoding/json"
 	"os"
 	"strconv"
@@ -92,14 +93,17 @@ func TestRemainingAccountsLayout(t *testing.T) {
 		TokenProgram:       mustPubkey("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"),
 	}
 	metas := remainingAccounts(p, csi) // BURN_AND_MINT: both token accounts present
-	if len(metas) != 11 || !metas[0].Writable || metas[1].Writable || !metas[3].Writable {
+	if len(metas) != 12 || !metas[0].Writable || metas[1].Writable || !metas[3].Writable || !metas[4].Writable {
 		t.Fatalf("unexpected layout: %+v", metas)
 	}
-	if metas[7].Key == p.Program || metas[8].Key == p.Program {
+	if metas[3].Key != stagedPDA(p.Program, csi.InstructionId) {
+		t.Fatal("staged PDA must follow config")
+	}
+	if metas[8].Key == p.Program || metas[9].Key == p.Program {
 		t.Fatal("BURN_AND_MINT must pass both token accounts")
 	}
 	csi.Intent = 0 // MINT_ONLY: from placeholder
-	if m := remainingAccounts(p, csi); m[7].Key != p.Program || m[7].Writable {
+	if m := remainingAccounts(p, csi); m[8].Key != p.Program || m[8].Writable {
 		t.Fatal("MINT_ONLY must use program id placeholder for from_token")
 	}
 	h1, h2 := accountsHash(metas), accountsHash(remainingAccounts(p, csi))
@@ -109,5 +113,26 @@ func TestRemainingAccountsLayout(t *testing.T) {
 	fr := encodeForwarderReport(h1, []byte{1, 2, 3})
 	if len(fr) != 32+4+3 || fr[32] != 3 || fr[33] != 0 {
 		t.Fatalf("bad forwarder report encoding %x", fr)
+	}
+}
+
+func TestErrorClassification(t *testing.T) {
+	if !isAccountNotFound(errors.New("GetAccountInfo executed: Public:System:Unavailable:solana GetAccountInfo: not found")) {
+		t.Fatal("CRE not-found error must mean account missing")
+	}
+	if isAccountNotFound(errors.New("rpc timeout")) || isAccountNotFound(nil) {
+		t.Fatal("other errors are transient, not missing")
+	}
+	for _, r := range []string{
+		"Program failed: custom program error: 0x1778",
+		`{"InstructionError":[2,{"Custom":6008}]}`,
+		"Error Code: AlreadyExecuted",
+	} {
+		if !isAlreadyExecutedFailure(r) {
+			t.Fatalf("expected ALREADY_EXECUTED: %s", r)
+		}
+	}
+	if isAlreadyExecutedFailure("custom program error: 0x1779") || isAlreadyExecutedFailure("SignerUnauthorized") {
+		t.Fatal("other errors must stay FAILED")
 	}
 }

@@ -28,10 +28,13 @@ CHAIN_ID=${CHAIN_ID:-11155111}
 RPC_URL=${RPC_URL:-https://ethereum-sepolia-rpc.publicnode.com}
 
 echo "Deploying contracts using CHAIN_ID=$CHAIN_ID"
+# FORGE_SCRIPT_FLAGS=--skip-simulation uses the node's eth_estimateGas instead of Foundry's
+# local EVM (needed when the network's gas rules are newer than your Foundry version).
 
 forge script script/Deploy.s.sol:Deploy \
   --chain-id "$CHAIN_ID" \
   --rpc-url "$RPC_URL" \
   --broadcast \
+  ${FORGE_SCRIPT_FLAGS:-} \
   --private-key "$PRIVATE_KEY" \
   -vvv

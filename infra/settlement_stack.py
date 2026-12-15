@@ -21,6 +21,8 @@ class SettlementStack(Stack):
         # Optional Solana network (see non-evm-deployments/solana). Empty = disabled.
         solana_chain_id = self.node.try_get_context("solanaChainId") or ""
         solana_program_id = self.node.try_get_context("solanaProgramId") or ""
+        # Public endpoint by default: never put a keyed RPC URL here (Lambda env is plaintext).
+        solana_rpc_url = self.node.try_get_context("solanaRpcUrl") or "https://api.devnet.solana.com"
 
         signer_key = kms.Key(
             self,
@@ -29,6 +31,19 @@ class SettlementStack(Stack):
             key_usage=kms.KeyUsage.SIGN_VERIFY,
             removal_policy=RemovalPolicy.DESTROY,
         )
+
+        # Solana fee payer for `stage` txs (KMS Ed25519; no private key exists).
+        # Pays fees/rent only; it cannot settle or move tokens.
+        stager_key = None
+        if solana_chain_id and solana_program_id:
+            stager_key = kms.Key(
+                self,
+                "SolanaStagerKey",
+                key_spec=kms.KeySpec.ECC_NIST_P256,  # overridden below; aws-cdk-lib 2.137 lacks the enum
+                key_usage=kms.KeyUsage.SIGN_VERIFY,
+                removal_policy=RemovalPolicy.DESTROY,
+            )
+            stager_key.node.default_child.add_property_override("KeySpec", "ECC_NIST_EDWARDS25519")
 
         raw_bucket = s3.Bucket(
             self,
@@ -95,6 +110,8 @@ class SettlementStack(Stack):
                 "ALLOWED_CHAIN_ID": str(allowed_chain_id),
                 "SOLANA_CHAIN_ID": str(solana_chain_id),
                 "SOLANA_PROGRAM_ID": str(solana_program_id),
+                "SOLANA_STAGER_KEY_ID": stager_key.key_id if stager_key else "",
+                "SOLANA_RPC_URL": solana_rpc_url,
             },
         )
 
@@ -103,6 +120,8 @@ class SettlementStack(Stack):
         audit_table.grant_read_write_data(lambda_fn)
         raw_bucket.grant_read_write(lambda_fn)
         signer_key.grant(lambda_fn, "kms:Sign", "kms:GetPublicKey")
+        if stager_key:
+            stager_key.grant(lambda_fn, "kms:Sign", "kms:GetPublicKey")
 
         api = apigw.RestApi(
             self,
@@ -166,6 +185,8 @@ class SettlementStack(Stack):
         CfnOutput(self, "ApiBaseUrl", value=api.url)
         CfnOutput(self, "ApiKeyId", value=api_key.key_id)
         CfnOutput(self, "KmsKeyId", value=signer_key.key_id)
+        if stager_key:
+            CfnOutput(self, "SolanaStagerKeyId", value=stager_key.key_id)
         CfnOutput(self, "RawBucketName", value=raw_bucket.bucket_name)
         CfnOutput(self, "InstructionsTableName", value=instructions_table.table_name)
         CfnOutput(self, "IdempotencyTableName", value=idempotency_table.table_name)

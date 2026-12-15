@@ -7,7 +7,7 @@
   "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
   "chainSelector": 16423721717087811551,
   "chainId": 16423721717087811551,
-  "computeLimit": 400000,
+  "computeLimit": 300000,
   "workflowRunId": "solana-production",
   "rpcMaxAttempts": 5
 }

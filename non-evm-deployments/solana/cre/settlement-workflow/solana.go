@@ -208,7 +208,9 @@ func toSolanaCsi(in Instruction) (SolanaCsi, error) {
 	return c, nil
 }
 
-// encodeSettlementReport is the Borsh encoding of `SettlementReport{instruction, signature: [u8;65]}`.
+// encodeSettlementReport is the Borsh encoding of `SettlementReport{instruction, signature: [u8;65]}`,
+// i.e. the `stage` arguments the AWS Lambda puts on-chain. The workflow itself only
+// sends the instruction ID; this is kept to pin cross-language parsing in tests.
 func encodeSettlementReport(c SolanaCsi, signatureHex string) ([]byte, error) {
 	sig, err := decodeHex(signatureHex, 65, "signature")
 	if err != nil {
@@ -264,6 +266,10 @@ func executedPDA(program Pubkey, instructionId [32]byte) Pubkey {
 	return mustPDA(program, []byte("executed"), instructionId[:])
 }
 
+func stagedPDA(program Pubkey, instructionId [32]byte) Pubkey {
+	return mustPDA(program, []byte("staged"), instructionId[:])
+}
+
 // remainingAccounts builds the keystone-forwarder account list:
 // [forwarderState, forwarderAuthority, ...OnReport accounts from `config` on].
 // Order must match `OnReport` in programs/settlement/src/lib.rs.
@@ -278,6 +284,7 @@ func remainingAccounts(p programAccounts, c SolanaCsi) []accountMeta {
 		{Key: p.ForwarderState, Writable: true},
 		{Key: p.ForwarderAuthority},
 		{Key: mustPDA(p.Program, []byte("config"))},
+		{Key: stagedPDA(p.Program, c.InstructionId), Writable: true},
 		{Key: executedPDA(p.Program, c.InstructionId), Writable: true},
 		{Key: mustPDA(p.Program, []byte("vault")), Writable: true},
 		{Key: c.Asset, Writable: true},
@@ -287,4 +294,23 @@ func remainingAccounts(p programAccounts, c SolanaCsi) []accountMeta {
 		{Key: p.TokenProgram},
 		{Key: mustPubkey(systemProgramB58)},
 	}
+}
+
+// isAccountNotFound reports whether a CRE Solana GetAccountInfo error means the
+// account does not exist (the capability returns an error, not an empty value).
+func isAccountNotFound(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "not found")
+}
+
+// alreadyExecutedErrorCode is SettlementError::AlreadyExecuted (Anchor 6000 + index 8).
+const alreadyExecutedErrorCode = 6008
+
+// isAlreadyExecutedFailure reports whether a failed tx reverted with ALREADY_EXECUTED,
+// i.e. another tx settled the instruction first (duplicate, not a failure).
+func isAlreadyExecutedFailure(reason string) bool {
+	r := strings.ToLower(reason)
+	return strings.Contains(r, "alreadyexecuted") || strings.Contains(r, "already_executed") ||
+		strings.Contains(r, fmt.Sprintf("0x%x", alreadyExecutedErrorCode)) ||
+		strings.Contains(r, fmt.Sprintf("custom program error: %d", alreadyExecutedErrorCode)) ||
+		strings.Contains(r, fmt.Sprintf(`"custom":%d`, alreadyExecutedErrorCode))
 }

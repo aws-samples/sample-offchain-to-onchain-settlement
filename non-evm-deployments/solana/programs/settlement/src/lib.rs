@@ -1,8 +1,12 @@
 //! Solana counterpart of `contracts/SettlementConsumer.sol` + `KeyRegistry.sol`.
 //!
-//! Receives Chainlink CRE reports via the keystone-forwarder program, verifies
-//! the AWS KMS (secp256k1) signature over the Solana CSI, enforces chain ID,
-//! expiry and replay protection, then mints/burns SPL tokens.
+//! Two steps, because a CSI + signature does not fit in a CRE Solana report:
+//! 1. `stage`: anyone (the AWS Lambda, via a KMS Ed25519 fee payer) stores the
+//!    KMS-signed CSI in a Staged PDA. The secp256k1 signature is verified here
+//!    so only authorized CSIs can occupy an instruction ID. Moves no value.
+//! 2. `on_report`: the keystone-forwarder delivers a CRE report carrying only
+//!    the 32-byte instruction ID. All checks run again (chain ID, expiry,
+//!    replay, signature, signer allowlist), then SPL tokens are minted/burned.
 #![allow(deprecated)] // anchor-lang 0.31 #[program] macro uses AccountInfo::realloc
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::{keccak, secp256k1_recover::secp256k1_recover};
@@ -15,6 +19,7 @@ pub const SEED_CONFIG: &[u8] = b"config";
 pub const SEED_EXECUTED: &[u8] = b"executed";
 pub const SEED_VAULT: &[u8] = b"vault";
 pub const SEED_AUTHORITY: &[u8] = b"authority";
+pub const SEED_STAGED: &[u8] = b"staged";
 pub const MAX_SIGNERS: usize = 8;
 
 pub const DOMAIN_NAME: &[u8] = b"SettlementInstruction";
@@ -102,19 +107,70 @@ pub mod settlement {
         Ok(())
     }
 
-    /// Called by the keystone-forwarder via CPI. `metadata` is unused (as on EVM).
+    /// Stores a KMS-signed CSI on-chain. Permissionless: the signature, not the
+    /// caller, authorizes the content. Rent is paid by `payer`.
+    pub fn stage(ctx: Context<Stage>, instruction: SolanaCsi, signature: [u8; 65]) -> Result<()> {
+        check_csi(&ctx.accounts.config, &instruction, &signature, &ctx.accounts.executed)?;
+        let staged = &mut ctx.accounts.staged;
+        staged.instruction = instruction;
+        staged.signature = signature;
+        staged.bump = ctx.bumps.staged;
+        emit!(SettlementStaged { instruction_id: staged.instruction.instruction_id });
+        Ok(())
+    }
+
+    /// Called by the keystone-forwarder via CPI. `report` is the 32-byte
+    /// instruction ID of a staged CSI; `metadata` is unused (as on EVM).
     pub fn on_report(ctx: Context<OnReport>, _metadata: Vec<u8>, report: Vec<u8>) -> Result<()> {
-        let decoded = SettlementReport::try_from_slice(&report)
+        let id: [u8; 32] = report
+            .as_slice()
+            .try_into()
             .map_err(|_| error!(SettlementError::ReportDecode))?;
-        settle(ctx, decoded.instruction, decoded.signature)
+
+        // Replay first, so a re-delivered report fails with ALREADY_EXECUTED
+        // even though its Staged account was closed on settlement.
+        let (executed_pda, _) = Pubkey::find_program_address(&[SEED_EXECUTED, &id], &crate::ID);
+        require_keys_eq!(ctx.accounts.executed.key(), executed_pda, SettlementError::ExecutedAccount);
+        require!(ctx.accounts.executed.owner != &crate::ID, SettlementError::AlreadyExecuted);
+
+        let staged_info = ctx.accounts.staged.to_account_info();
+        let (staged_pda, _) = Pubkey::find_program_address(&[SEED_STAGED, &id], &crate::ID);
+        require_keys_eq!(staged_info.key(), staged_pda, SettlementError::StagedAccount);
+        require!(staged_info.owner == &crate::ID, SettlementError::NotStaged);
+        let staged = Staged::try_deserialize(&mut &staged_info.try_borrow_data()?[..])?;
+
+        settle(&ctx, staged.instruction, staged.signature)?;
+        // Reclaim the Staged rent into the vault (which pays for Executed PDAs).
+        close_account(&staged_info, &ctx.accounts.vault.to_account_info())
+    }
+
+    /// Permissionless cleanup of a CSI that expired before settlement; rent goes to the vault.
+    pub fn close_expired(ctx: Context<CloseExpired>) -> Result<()> {
+        let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
+        require!(now > ctx.accounts.staged.instruction.expiry, SettlementError::NotExpired);
+        Ok(())
     }
 }
 
-fn settle(ctx: Context<OnReport>, csi: SolanaCsi, signature: [u8; 65]) -> Result<()> {
-    let config = &ctx.accounts.config;
-    let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
+/// Closes a program-owned account: lamports to `dest`, then hand it back to the system program.
+fn close_account(account: &AccountInfo, dest: &AccountInfo) -> Result<()> {
+    let lamports = account.lamports();
+    **dest.try_borrow_mut_lamports()? = dest.lamports().checked_add(lamports).unwrap();
+    **account.try_borrow_mut_lamports()? = 0;
+    account.assign(&system_program::ID);
+    account.resize(0)?;
+    Ok(())
+}
 
-    // Same checks, same order, as SettlementConsumer._settle.
+/// Same checks, same order, as SettlementConsumer._settle (minus the asset
+/// account match, which needs the mint). Returns the Executed PDA bump.
+fn check_csi(
+    config: &Config,
+    csi: &SolanaCsi,
+    signature: &[u8; 65],
+    executed: &AccountInfo,
+) -> Result<u8> {
+    let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
     require!(csi.chain_id == config.chain_id, SettlementError::ChainId);
     require!(now <= csi.expiry, SettlementError::Expired);
     require!(csi.expiry > csi.created_at, SettlementError::ExpiryOrder);
@@ -122,21 +178,26 @@ fn settle(ctx: Context<OnReport>, csi: SolanaCsi, signature: [u8; 65]) -> Result
 
     let (executed_pda, executed_bump) =
         Pubkey::find_program_address(&[SEED_EXECUTED, &csi.instruction_id], &crate::ID);
-    require_keys_eq!(ctx.accounts.executed.key(), executed_pda, SettlementError::ExecutedAccount);
-    require!(
-        ctx.accounts.executed.owner != &crate::ID,
-        SettlementError::AlreadyExecuted
-    );
+    require_keys_eq!(executed.key(), executed_pda, SettlementError::ExecutedAccount);
+    require!(executed.owner != &crate::ID, SettlementError::AlreadyExecuted);
 
     require!(csi.intent <= INTENT_BURN_ONLY, SettlementError::IntentInvalid);
     require!(
-        csi.instruction_id == derive_instruction_id(&csi),
+        csi.instruction_id == derive_instruction_id(csi),
         SettlementError::InstructionId
     );
 
-    let digest = hash_typed_data(&csi, config.chain_id);
-    let signer = recover_signer(&digest, &signature)?;
+    let digest = hash_typed_data(csi, config.chain_id);
+    let signer = recover_signer(&digest, signature)?;
     require!(config.signers.contains(&signer), SettlementError::SignerUnauthorized);
+    Ok(executed_bump)
+}
+
+/// Re-runs every check at settlement time (signer removal between stage and
+/// settle is honored), then marks executed and moves value.
+fn settle(ctx: &Context<OnReport>, csi: SolanaCsi, signature: [u8; 65]) -> Result<()> {
+    let config = &ctx.accounts.config;
+    let executed_bump = check_csi(config, &csi, &signature, &ctx.accounts.executed)?;
 
     require_keys_eq!(
         ctx.accounts.mint.key(),
@@ -145,7 +206,7 @@ fn settle(ctx: Context<OnReport>, csi: SolanaCsi, signature: [u8; 65]) -> Result
     );
 
     // Mark executed before moving value (mirrors `executed[id] = true`).
-    create_executed(&ctx, &csi.instruction_id, executed_bump)?;
+    create_executed(ctx, &csi.instruction_id, executed_bump)?;
 
     let authority_seeds: &[&[u8]] = &[SEED_AUTHORITY, &[config.authority_bump]];
     if csi.intent == INTENT_BURN_AND_MINT || csi.intent == INTENT_BURN_ONLY {
@@ -349,6 +410,7 @@ pub struct SolanaCsi {
     pub nonce: [u8; 32],
 }
 
+/// Borsh layout of the `stage` arguments (after the 8-byte discriminator).
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct SettlementReport {
     pub instruction: SolanaCsi,
@@ -378,6 +440,18 @@ impl Executed {
     pub const SPACE: usize = 8 + 32 + 8;
 }
 
+#[account]
+pub struct Staged {
+    pub instruction: SolanaCsi,
+    pub signature: [u8; 65],
+    pub bump: u8,
+}
+
+impl Staged {
+    /// discriminator + Borsh CSI (233) + signature + bump
+    pub const SPACE: usize = 8 + 233 + 65 + 1;
+}
+
 #[derive(Accounts)]
 pub struct Initialize<'info> {
     #[account(init, payer = admin, space = 8 + Config::INIT_SPACE, seeds = [SEED_CONFIG], bump)]
@@ -404,6 +478,30 @@ pub struct AdminOnly<'info> {
     pub admin: Signer<'info>,
 }
 
+#[derive(Accounts)]
+#[instruction(instruction: SolanaCsi)]
+pub struct Stage<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds = [SEED_CONFIG], bump = config.bump)]
+    pub config: Account<'info, Config>,
+    #[account(init, payer = payer, space = Staged::SPACE, seeds = [SEED_STAGED, instruction.instruction_id.as_ref()], bump)]
+    pub staged: Account<'info, Staged>,
+    /// CHECK: Executed PDA for the CSI; address and emptiness verified in `check_csi`.
+    pub executed: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CloseExpired<'info> {
+    #[account(seeds = [SEED_CONFIG], bump = config.bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, close = vault, seeds = [SEED_STAGED, staged.instruction.instruction_id.as_ref()], bump = staged.bump)]
+    pub staged: Account<'info, Staged>,
+    #[account(mut, seeds = [SEED_VAULT], bump = config.vault_bump)]
+    pub vault: SystemAccount<'info>,
+}
+
 /// Account order is shared with the CRE workflow (remaining accounts start at `config`).
 #[derive(Accounts)]
 pub struct OnReport<'info> {
@@ -414,7 +512,10 @@ pub struct OnReport<'info> {
     pub forwarder_authority: Signer<'info>,
     #[account(seeds = [SEED_CONFIG], bump = config.bump, has_one = forwarder_authority @ SettlementError::ForwarderOnly)]
     pub config: Account<'info, Config>,
-    /// CHECK: Executed PDA for the CSI; address and emptiness verified in `settle`.
+    /// CHECK: Staged PDA for the report's instruction ID; verified in `on_report`.
+    #[account(mut)]
+    pub staged: UncheckedAccount<'info>,
+    /// CHECK: Executed PDA for the CSI; address and emptiness verified in `on_report`/`check_csi`.
     #[account(mut)]
     pub executed: UncheckedAccount<'info>,
     #[account(mut, seeds = [SEED_VAULT], bump = config.vault_bump)]
@@ -441,6 +542,11 @@ pub struct SettlementExecuted {
     pub to_party: Pubkey,
     pub amount: u64,
     pub intent: u8,
+}
+
+#[event]
+pub struct SettlementStaged {
+    pub instruction_id: [u8; 32],
 }
 
 #[event]
@@ -515,6 +621,12 @@ pub enum SettlementError {
     TokenAccountMissing,
     #[msg("TOKEN_ACCOUNT_MISMATCH")]
     TokenAccountMismatch,
+    #[msg("STAGED_ACCOUNT")]
+    StagedAccount,
+    #[msg("NOT_STAGED")]
+    NotStaged,
+    #[msg("NOT_EXPIRED")]
+    NotExpired,
 }
 
 #[cfg(test)]

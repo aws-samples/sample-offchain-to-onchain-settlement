@@ -25,6 +25,10 @@ REGION=${AWS_REGION:-us-east-1}
 upsert_env() { # file key value
   grep -v "^$2=" "$1" > "$1.tmp" || true; mv "$1.tmp" "$1"; echo "$2=$3" >> "$1"
 }
+stack_output() {
+  aws cloudformation describe-stacks --stack-name SettlementStack \
+    --query "Stacks[0].Outputs[?OutputKey==\`$1\`].OutputValue" --output text --region $REGION
+}
 
 echo "=== Step 1/4: Build + deploy Anchor program to devnet ==="
 npm ci --no-audit --no-fund
@@ -52,11 +56,18 @@ cdk deploy \
   --require-approval never
 cd "$SOL_DIR"
 
+# Fund the KMS Ed25519 fee payer the Lambda uses for `stage` txs (fees + Staged rent).
+STAGER_KEY_ID=$(stack_output SolanaStagerKeyId)
+STAGER_PUBKEY_B64=$(aws kms get-public-key --key-id "$STAGER_KEY_ID" --query PublicKey --output text --region $REGION)
+SOLANA_STAGER_ADDRESS=$(node -e 'const {PublicKey}=require("@solana/web3.js");console.log(new PublicKey(Buffer.from(process.argv[1],"base64").subarray(-32)).toBase58())' "$STAGER_PUBKEY_B64")
+STAGER_BALANCE=$(solana balance "$SOLANA_STAGER_ADDRESS" --url "$SOLANA_RPC_URL" | awk '{print $1}')
+if awk "BEGIN{exit !($STAGER_BALANCE < ${STAGER_FUNDING_SOL:-0.2})}"; then
+  solana transfer --allow-unfunded-recipient --url "$SOLANA_RPC_URL" --keypair "$SOLANA_KEYPAIR" \
+    "$SOLANA_STAGER_ADDRESS" "${STAGER_FUNDING_SOL:-0.2}"
+fi
+upsert_env .deploy-output.env SOLANA_STAGER_ADDRESS "$SOLANA_STAGER_ADDRESS"
+
 echo "=== Step 4/4: Configure Solana CRE workflow ==="
-stack_output() {
-  aws cloudformation describe-stacks --stack-name SettlementStack \
-    --query "Stacks[0].Outputs[?OutputKey==\`$1\`].OutputValue" --output text --region $REGION
-}
 API_BASE=$(stack_output ApiBaseUrl)
 API_KEY_ID=$(stack_output ApiKeyId)
 AWS_API_KEY=$(aws apigateway get-api-key --api-key $API_KEY_ID --include-value --query 'value' --output text --region $REGION)
@@ -91,7 +102,7 @@ cat > cre/settlement-workflow/config.$TARGET.json << JSONEOF
   "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
   "chainSelector": $SOLANA_CHAIN_SELECTOR,
   "chainId": $SOLANA_CHAIN_ID,
-  "computeLimit": 400000,
+  "computeLimit": 300000,
   "workflowRunId": "solana-$TARGET",
   "rpcMaxAttempts": 5
 }
