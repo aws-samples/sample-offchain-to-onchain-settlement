@@ -28,8 +28,8 @@ set -a; source "$ROOT_DIR/.env"; source .env; set +a
 SOLANA_KEYPAIR="${SOLANA_KEYPAIR/#\~/$HOME}"
 REGION=${AWS_REGION:-us-east-1}
 
-upsert_env() { # file key value
-  grep -v "^$2=" "$1" > "$1.tmp" || true; mv "$1.tmp" "$1"; echo "$2=$3" >> "$1"
+upsert_env() { # file key value (rewrites in place so file permissions are kept)
+  grep -v "^$2=" "$1" > "$1.tmp" || true; cat "$1.tmp" > "$1"; rm -f "$1.tmp"; echo "$2=$3" >> "$1"
 }
 stack_output() {
   aws cloudformation describe-stacks --stack-name SettlementStack \

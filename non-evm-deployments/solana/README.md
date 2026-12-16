@@ -103,7 +103,9 @@ The script:
 6. Writes the CRE workflow config (`cre/.env`, `cre/project.yaml`,
    `cre/settlement-workflow/config.*.json`).
 
-It is safe to re-run. An existing config is kept, and the program is upgraded in place.
+It is safe to re-run. An existing config is kept, and the program is upgraded in place. If the
+AWS stack was recreated, which creates a new KMS key, the re-run automatically authorizes the new
+KMS signer. Older signers stay until you run `remove_signer`.
 
 To add Ethereum later, set `PRIVATE_KEY` in the root `.env` and run the root
 `./scripts/deploy.sh`. It reuses the same stack and keeps the Solana settings.

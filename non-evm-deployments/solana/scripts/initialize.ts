@@ -54,7 +54,22 @@ async function main() {
       .rpc();
     console.error(`Initialized config ${config.toBase58()}`);
   } else {
-    console.error("Config already initialized; leaving signers/forwarder unchanged (use admin instructions to rotate)");
+    // Re-run (e.g. the AWS stack was recreated with a new KMS key): trust the current KMS signer.
+    // Other signers are left as-is; remove stale ones with `remove_signer` if needed.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const state = await (program.account as any).config.fetch(config);
+    const signers: Buffer[] = state.signers.map((s: number[]) => Buffer.from(s));
+    if (signers.some((s) => s.equals(kmsSigner))) {
+      console.error("Config already initialized; KMS signer already authorized");
+    } else if (!state.admin.equals(payer.publicKey)) {
+      throw new Error(`KMS signer 0x${kmsSigner.toString("hex")} is not authorized and ${payer.publicKey.toBase58()} is not the admin`);
+    } else {
+      await program.methods.addSigner([...kmsSigner]).accountsPartial({ config, admin: payer.publicKey }).rpc();
+      console.error(`Added KMS signer 0x${kmsSigner.toString("hex")} (existing: ${signers.map((s) => "0x" + s.toString("hex")).join(", ") || "none"})`);
+    }
+    if (!state.forwarderAuthority.equals(forwarderAuthority)) {
+      console.error(`Note: on-chain forwarder ${state.forwarderAuthority.toBase58()} differs from .env; rotate with set_forwarder_authority if intended`);
+    }
   }
 
   // Keep the rent vault funded: each Executed PDA costs ~0.001 SOL of rent.
