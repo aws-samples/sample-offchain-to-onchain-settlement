@@ -116,23 +116,33 @@ To add Ethereum later, set `PRIVATE_KEY` in the root `.env` and run the root
 
 ### 3. Send an instruction
 
+Run this from `non-evm-deployments/solana`. It reads the mint, API key and API URL from the
+deploy output and mints 1 token (6 decimals) to your deployer wallet. The stack's region is
+fixed to `us-east-1` in `infra/app.py`.
+
 ```bash
-curl -X POST "$API_BASE/messages" -H "x-api-key: $AWS_API_KEY_VALUE" -H "Content-Type: application/json" -d '{
-  "rawMessage": "hello solana",
-  "asset": "<SOLANA_MINT>",
+set -a; source .env; source .deploy-output.env; source cre/.env; set +a
+API_BASE=$(aws cloudformation describe-stacks --stack-name SettlementStack --region us-east-1 \
+  --query 'Stacks[0].Outputs[?OutputKey==`ApiBaseUrl`].OutputValue' --output text)
+WALLET=$(solana address -k "${SOLANA_KEYPAIR/#\~/$HOME}")
+
+curl -s -X POST "${API_BASE}messages" -H "x-api-key: $AWS_API_KEY_VALUE" -H "Content-Type: application/json" -d @- <<EOF
+{
+  "rawMessage": "hello solana $(date +%s)",
+  "asset": "$SOLANA_MINT",
   "amount": "1000000",
   "fromParty": "11111111111111111111111111111111",
-  "toParty": "<your wallet>",
-  "valueTime": 1700000000,
+  "toParty": "$WALLET",
+  "valueTime": $(date +%s),
   "intent": "MINT_ONLY",
   "chainId": 16423721717087811551
-}'
+}
+EOF
 ```
 
-`API_BASE` is printed by the deploy script, and `AWS_API_KEY_VALUE` is in `cre/.env`. The
-recipient needs a token account for the mint. The deploy script creates one for each
-`SOLANA_DEMO_OWNERS` wallet. For an unused party, use `1111…1111`, the Solana equivalent of
-the zero address.
+The deploy script creates a token account for each `SOLANA_DEMO_OWNERS` wallet (default: your
+deployer wallet), and the recipient must have one. For an unused party, use `1111…1111`, the
+Solana equivalent of the zero address.
 
 The response's `stage` field shows the staging status. The worker records later changes, which
 you can see with `GET /instructions`:
