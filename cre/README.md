@@ -18,7 +18,7 @@ cre/
 ## How It Works
 
 1. **Cron Trigger**: Workflow runs on schedule (default: every 30 seconds — CRE minimum)
-2. **Fetch Pending**: Calls `GET /instructions/pending` on AWS API
+2. **Fetch Pending**: Calls `GET /instructions/pending?chainId=<chainId>` on AWS API (only this chain's instructions; other networks such as [Solana](../non-evm-deployments/solana/) run their own workflow)
 3. **Encode Report**: Converts CSI + signature into ABI-encoded report
 4. **Submit On-Chain**: Sends report via KeystoneForwarder to SettlementConsumer
 5. **Report Status**: Calls `POST /instructions/{id}/status` with outcome

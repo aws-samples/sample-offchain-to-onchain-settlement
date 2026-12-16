@@ -27,6 +27,8 @@ CHAIN_ID=${CHAIN_ID:-11155111}
 REGION=${AWS_REGION:-us-east-1}
 CRE_CHAIN_NAME=${CRE_CHAIN_NAME:-ethereum-testnet-sepolia}
 CHAIN_SELECTOR=${CHAIN_SELECTOR:-16015286601757825753}
+# Preserve Solana settings (written by non-evm-deployments/solana/scripts/deploy.sh) across EVM redeploys.
+SOLANA_CDK_CONTEXT="-c solanaChainId=${SOLANA_CHAIN_ID:-} -c solanaProgramId=${SOLANA_PROGRAM_ID:-}"
 
 # Step 1: Deploy AWS infrastructure (initial)
 echo ""
@@ -34,7 +36,7 @@ echo "=== Step 1/4: Deploying AWS infrastructure ==="
 cd infra
 pip install -q -r requirements.txt
 cdk bootstrap --quiet 2>/dev/null || true
-cdk deploy -c verifyingContract=0x0000000000000000000000000000000000000000 -c chainId=$CHAIN_ID --require-approval never
+cdk deploy -c verifyingContract=0x0000000000000000000000000000000000000000 -c chainId=$CHAIN_ID $SOLANA_CDK_CONTEXT --require-approval never
 cd ..
 
 # Step 2: Get KMS signer address
@@ -61,7 +63,7 @@ source .env
 echo ""
 echo "=== Step 4/4: Updating AWS and configuring CRE ==="
 cd infra
-cdk deploy -c verifyingContract=$SETTLEMENT_CONSUMER -c chainId=$CHAIN_ID --require-approval never
+cdk deploy -c verifyingContract=$SETTLEMENT_CONSUMER -c chainId=$CHAIN_ID $SOLANA_CDK_CONTEXT --require-approval never
 cd ..
 
 # Configure CRE

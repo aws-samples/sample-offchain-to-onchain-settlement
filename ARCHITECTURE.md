@@ -120,3 +120,13 @@ keccak256("\x19\x01" || domainSeparator || structHash)
 4. **Chain-bound**: `chainId == block.chainid` enforced on-chain
 5. **Forwarder-only**: `onReport()` only accepts calls from KeystoneForwarder
 6. **Deterministic ID**: `instructionId` must match on-chain derivation
+
+## Non-EVM Networks
+
+The same CSI model, KMS key and security invariants are implemented for Solana Devnet in
+[`non-evm-deployments/solana/`](non-evm-deployments/solana/): an Anchor program verifies the
+KMS secp256k1 signature via `secp256k1_recover`, enforces chain ID, expiry and replay protection
+(an `Executed` PDA per `instructionId`), and mints/burns SPL (Token-2022) tokens. Because a CSI does
+not fit in a CRE Solana report, an SQS-fed worker Lambda first stages it on-chain, paying fees with
+a KMS Ed25519 key, and the CRE report carries only the `instructionId`. Each network's CRE
+workflow fetches only its own instructions via `GET /instructions/pending?chainId=<id>`.

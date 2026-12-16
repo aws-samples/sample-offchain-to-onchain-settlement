@@ -6,6 +6,8 @@
 
 A hybrid off-chain/on-chain settlement system that bridges traditional financial messages (SWIFT, ISO 20022, etc.) to blockchain token operations, using AWS for ingestion/signing/storage and Chainlink Runtime Environment (CRE) for orchestration and decentralized execution.
 
+> **Note:** Looking for non-EVM support? Check out the [Solana implementation](non-evm-deployments/solana/).
+
 Each incoming message is normalized into a single canonical payload used across AWS, CRE, and onchain.
 
 This payload, defined as a **Canonical Settlement Instruction (CSI)**, is the minimal, deterministic, KMS-signed representation of a settlement. It encodes canonical semantics (asset, amount, parties, value time, intent, chain) and yields a stable `instructionId` for auditability and safe retries, while keeping raw messages off-chain.
@@ -80,6 +82,7 @@ executed[csi.instructionId] = true;
 ├── infra/                  # CDK stack (API Gateway, Lambda, DynamoDB, S3, KMS)
 ├── contracts/              # Solidity (SettlementConsumer, Token, KeyRegistry)
 ├── cre/                    # Chainlink CRE workflow
+├── non-evm-deployments/    # Non-EVM networks (Solana Devnet: Anchor program + CRE workflow)
 ├── examples/               # Sample payloads
 ├── scripts/                # Operational helpers
 ├── TEST_PLAN.md           # Manual test checklist

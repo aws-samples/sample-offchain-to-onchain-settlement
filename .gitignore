@@ -30,3 +30,10 @@ cre/settlement-workflow/config.staging.json
 broadcast/
 .DS_Store
 .kiro
+
+# Solana (non-evm-deployments/solana)
+non-evm-deployments/solana/target/
+non-evm-deployments/solana/node_modules/
+non-evm-deployments/solana/.anchor/
+non-evm-deployments/solana/test-ledger/
+non-evm-deployments/solana/.deploy-output.env

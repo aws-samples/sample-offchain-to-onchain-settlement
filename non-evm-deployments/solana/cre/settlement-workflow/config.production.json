@@ -1,0 +1,13 @@
+{
+  "schedule": "*/30 * * * * *",
+  "awsApiBase": "https://YOUR_API_GATEWAY_URL/prod/",
+  "programId": "DHZYTqZ45hvHcjxiw51Wsh44MACkiRfNaWHR5LmuUm3q",
+  "forwarderState": "YOUR_KEYSTONE_FORWARDER_STATE",
+  "forwarderAuthority": "YOUR_FORWARDER_AUTHORITY_PDA",
+  "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "chainSelector": 16423721717087811551,
+  "chainId": 16423721717087811551,
+  "computeLimit": 300000,
+  "workflowRunId": "solana-production",
+  "rpcMaxAttempts": 5
+}

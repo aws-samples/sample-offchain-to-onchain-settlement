@@ -1,0 +1,5 @@
+// Separate workspace so the Solana SDK never changes the EVM workflow's
+// dependency graph (root go.work only `use ./cre`).
+go 1.25.3
+
+use .
