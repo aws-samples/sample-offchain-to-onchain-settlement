@@ -4,11 +4,15 @@ from aws_cdk import (
     RemovalPolicy,
     Stack,
     aws_apigateway as apigw,
+    aws_cloudwatch as cloudwatch,
     aws_dynamodb as ddb,
     aws_kms as kms,
     aws_lambda as lambda_,
+    aws_lambda_event_sources as lambda_events,
     aws_s3 as s3,
+    aws_sqs as sqs,
 )
+from cdk_nag import NagSuppressions
 from constructs import Construct
 
 
@@ -86,18 +90,43 @@ class SettlementStack(Stack):
             removal_policy=RemovalPolicy.DESTROY,
         )
 
+        lambda_code = lambda_.Code.from_asset(
+            "../aws",
+            exclude=[
+                "**/__pycache__",
+                "*.pyc",
+            ],
+        )
+
+        # Solana staging queue: the API enqueues, a worker Lambda stages on-chain.
+        stage_queue = None
+        stage_dlq = None
+        if stager_key:
+            stage_dlq = sqs.Queue(
+                self,
+                "SolanaStageDLQ",
+                encryption=sqs.QueueEncryption.SQS_MANAGED,
+                enforce_ssl=True,
+                retention_period=Duration.days(14),
+            )
+            NagSuppressions.add_resource_suppressions(
+                stage_dlq, [{"id": "AwsSolutions-SQS3", "reason": "This queue is the dead-letter queue"}]
+            )
+            stage_queue = sqs.Queue(
+                self,
+                "SolanaStageQueue",
+                encryption=sqs.QueueEncryption.SQS_MANAGED,
+                enforce_ssl=True,
+                visibility_timeout=Duration.seconds(360),  # 6x the worker timeout (AWS guidance)
+                dead_letter_queue=sqs.DeadLetterQueue(max_receive_count=5, queue=stage_dlq),
+            )
+
         lambda_fn = lambda_.Function(
             self,
             "IngestionHandler",
             runtime=lambda_.Runtime.PYTHON_3_11,
             handler="app.handler",
-            code=lambda_.Code.from_asset(
-                "../aws",
-                exclude=[
-                    "**/__pycache__",
-                    "*.pyc",
-                ],
-            ),
+            code=lambda_code,
             timeout=Duration.seconds(30),
             environment={
                 "INSTRUCTIONS_TABLE": instructions_table.table_name,
@@ -110,8 +139,7 @@ class SettlementStack(Stack):
                 "ALLOWED_CHAIN_ID": str(allowed_chain_id),
                 "SOLANA_CHAIN_ID": str(solana_chain_id),
                 "SOLANA_PROGRAM_ID": str(solana_program_id),
-                "SOLANA_STAGER_KEY_ID": stager_key.key_id if stager_key else "",
-                "SOLANA_RPC_URL": solana_rpc_url,
+                "SOLANA_STAGE_QUEUE_URL": stage_queue.queue_url if stage_queue else "",
             },
         )
 
@@ -120,8 +148,42 @@ class SettlementStack(Stack):
         audit_table.grant_read_write_data(lambda_fn)
         raw_bucket.grant_read_write(lambda_fn)
         signer_key.grant(lambda_fn, "kms:Sign", "kms:GetPublicKey")
+
         if stager_key:
-            stager_key.grant(lambda_fn, "kms:Sign", "kms:GetPublicKey")
+            # Only the internal worker can sign Solana txs; the API Lambda can only enqueue.
+            stage_queue.grant_send_messages(lambda_fn)
+            stage_fn = lambda_.Function(
+                self,
+                "SolanaStageWorker",
+                runtime=lambda_.Runtime.PYTHON_3_11,
+                handler="solana_stage_worker.handler",
+                code=lambda_code,
+                timeout=Duration.seconds(60),
+                environment={
+                    "INSTRUCTIONS_TABLE": instructions_table.table_name,
+                    "SOLANA_CHAIN_ID": str(solana_chain_id),
+                    "SOLANA_PROGRAM_ID": str(solana_program_id),
+                    "SOLANA_STAGER_KEY_ID": stager_key.key_id,
+                    "SOLANA_RPC_URL": solana_rpc_url,
+                },
+            )
+            stage_fn.add_event_source(
+                lambda_events.SqsEventSource(
+                    stage_queue, batch_size=5, report_batch_item_failures=True, max_concurrency=2
+                )
+            )
+            instructions_table.grant(stage_fn, "dynamodb:GetItem", "dynamodb:UpdateItem")
+            stager_key.grant(stage_fn, "kms:Sign", "kms:GetPublicKey")
+            cloudwatch.Alarm(
+                self,
+                "SolanaStageDLQAlarm",
+                alarm_description="Solana CSIs failed to stage 5 times (check stager SOL balance / RPC)",
+                metric=stage_dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(1)),
+                threshold=1,
+                evaluation_periods=1,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+            )
 
         api = apigw.RestApi(
             self,
@@ -187,6 +249,7 @@ class SettlementStack(Stack):
         CfnOutput(self, "KmsKeyId", value=signer_key.key_id)
         if stager_key:
             CfnOutput(self, "SolanaStagerKeyId", value=stager_key.key_id)
+            CfnOutput(self, "SolanaStageDLQUrl", value=stage_dlq.queue_url)
         CfnOutput(self, "RawBucketName", value=raw_bucket.bucket_name)
         CfnOutput(self, "InstructionsTableName", value=instructions_table.table_name)
         CfnOutput(self, "IdempotencyTableName", value=idempotency_table.table_name)

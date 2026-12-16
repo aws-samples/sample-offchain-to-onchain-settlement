@@ -32,16 +32,20 @@ They do share one backend, so an AWS stack change affects both.
 1. **Submit.** A client calls `POST /messages` with `chainId=16423721717087811551` (Solana Devnet).
 2. **Sign.** The Lambda builds the CSI and signs it with the KMS secp256k1 key, the same key
    used for Ethereum.
-3. **Stage.** The Lambda sends a `stage` transaction that stores the signed CSI on Solana. A KMS
-   Ed25519 key signs and pays for this transaction, so no private key exists anywhere. The
-   program checks the KMS signature before storing anything.
-4. **Pick up.** On a schedule, the CRE workflow fetches pending Solana instructions from the API.
-5. **Report.** For each staged instruction, CRE sends a report containing only the 32-byte
+3. **Queue.** The API saves the instruction, puts its ID on an SQS queue and responds right away.
+   It never waits on Solana.
+4. **Stage.** A worker Lambda reads the queue and sends a `stage` transaction that stores the
+   signed CSI on Solana. A KMS Ed25519 key signs and pays for it, so no private key exists
+   anywhere. The program checks the KMS signature before storing anything. If staging fails (RPC
+   down, empty stager wallet), SQS retries it. After 5 failures the message goes to a
+   dead-letter queue and a CloudWatch alarm fires.
+5. **Pick up.** On a schedule, the CRE workflow fetches pending Solana instructions from the API.
+6. **Report.** For each staged instruction, CRE sends a report containing only the 32-byte
    `instructionId` to Chainlink's keystone-forwarder program.
-6. **Settle.** The forwarder calls the program's `on_report`. It loads the staged CSI and
+7. **Settle.** The forwarder calls the program's `on_report`. It loads the staged CSI and
    re-runs every check. Then it mints or burns tokens, records the instruction as executed and
    deletes the staged copy.
-7. **Confirm.** The workflow verifies the result on-chain and reports `CONFIRMED` (or `FAILED`)
+8. **Confirm.** The workflow verifies the result on-chain and reports `CONFIRMED` (or `FAILED`)
    back to the API.
 
 ### Why stage first?
@@ -130,14 +134,18 @@ recipient needs a token account for the mint. The deploy script creates one for 
 `SOLANA_DEMO_OWNERS` wallet. For an unused party, use `1111…1111`, the Solana equivalent of
 the zero address.
 
-The response's `stage` field shows what happened on-chain:
+The response's `stage` field shows the staging status. The worker records later changes, which
+you can see with `GET /instructions`:
 
 | `stage` | Meaning |
 |---|---|
-| `SUBMITTED` | Stage transaction sent (`stageTx` holds its signature) |
-| `STAGED` | Already staged earlier |
+| `QUEUED` | Accepted; the worker will stage it within seconds |
+| `STAGED` | On-chain and ready for CRE (`stageTx` holds the transaction signature) |
 | `SETTLED` | Already settled |
-| `FAILED` | Staging failed. POST the same message again to retry; it won't be duplicated. |
+| `FAILED` | Couldn't be queued. POST the same message again to retry; it won't be duplicated. |
+
+If the dead-letter queue (stack output `SolanaStageDLQUrl`) fills up, check the stager's SOL
+balance and the RPC endpoint. Then re-POST the affected messages.
 
 ### 4. Settle it with CRE
 
@@ -219,7 +227,8 @@ Some consequences of running the checks again at settlement:
 - **Rent.**
   - The stager pays about 0.003 SOL per staged CSI. Settlement moves that rent into the vault,
     which pays for `Executed` accounts.
-  - Keep the vault and the stager funded (`VAULT_FUNDING_SOL`, `STAGER_FUNDING_SOL`).
+  - Keep the vault and the stager funded (`VAULT_FUNDING_SOL`, `STAGER_FUNDING_SOL`). An empty
+    stager makes staging fail, which triggers the DLQ alarm.
   - Pre-funding an `Executed` address with lamports can't block a settlement, because the program
     allocates and assigns that account instead of creating it.
 - **Tokens.**
@@ -232,8 +241,12 @@ Some consequences of running the checks again at settlement:
   - Only the program's upgrade authority can initialize it, which prevents front-running.
   - After that, `admin` manages `add_signer`, `remove_signer`, `set_admin` and
     `set_forwarder_authority`.
-- **Lambda RPC.**
-  - The Lambda uses `SOLANA_RPC_URL`, which defaults to `https://api.devnet.solana.com`. Change it
+- **Stage worker.**
+  - Only the worker Lambda can sign with the Ed25519 key. The internet-facing API Lambda can
+    only send to the queue.
+  - The worker uses only the instruction ID from each message and loads the CSI from DynamoDB.
+  - At most 2 workers run at once, to stay under public RPC rate limits.
+  - The worker uses `SOLANA_RPC_URL`, which defaults to `https://api.devnet.solana.com`. Change it
     with the `solanaRpcUrl` CDK context.
   - Don't use a keyed RPC URL there, because Lambda environment variables are stored in
     plaintext.

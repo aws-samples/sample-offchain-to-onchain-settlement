@@ -112,36 +112,104 @@ class StagerTest(unittest.TestCase):
             self.assertEqual(sent, [])
 
 
-class AppStagingTest(unittest.TestCase):
-    def test_stage_failure_keeps_instruction(self):
+def _solana_env(**extra):
+    os.environ.update(
+        {
+            "INSTRUCTIONS_TABLE": "i", "IDEMPOTENCY_TABLE": "d", "AUDIT_TABLE": "a", "RAW_BUCKET": "b",
+            "KMS_KEY_ID": "k", "ALLOWED_CHAIN_ID": "11155111", "AWS_DEFAULT_REGION": "us-east-1",
+            "SOLANA_CHAIN_ID": "16423721717087811551", "SOLANA_PROGRAM_ID": FIXTURE["programId"],
+            **extra,
+        }
+    )
+
+
+class AppEnqueueTest(unittest.TestCase):
+    def setUp(self):
         import importlib
 
-        os.environ.update(
-            {
-                "INSTRUCTIONS_TABLE": "i", "IDEMPOTENCY_TABLE": "d", "AUDIT_TABLE": "a", "RAW_BUCKET": "b",
-                "KMS_KEY_ID": "k", "ALLOWED_CHAIN_ID": "11155111", "AWS_DEFAULT_REGION": "us-east-1",
-                "SOLANA_CHAIN_ID": "16423721717087811551", "SOLANA_PROGRAM_ID": FIXTURE["programId"],
-                "SOLANA_STAGER_KEY_ID": "stager",
-            }
+        _solana_env(SOLANA_STAGE_QUEUE_URL="https://sqs.invalid/q")
+        self.app = importlib.reload(importlib.import_module("app"))
+        self.created = {"status": "PENDING", "instruction": FIXTURE["csi"], "signature": FIXTURE["signature"]}
+
+    def tearDown(self):
+        import importlib
+
+        os.environ["SOLANA_STAGE_QUEUE_URL"] = ""
+        importlib.reload(self.app)
+
+    def _post(self, sqs, created=None):
+        with mock.patch.object(self.app, "_create_solana_instruction", return_value=dict(created or self.created)), \
+                mock.patch.object(self.app, "_get_sqs", return_value=sqs):
+            return self.app._post_messages_solana({})
+
+    def test_enqueues_only_the_instruction_id(self):
+        sqs = mock.Mock()
+        self.assertEqual(self._post(sqs)["stage"], "QUEUED")
+        body = json.loads(sqs.send_message.call_args.kwargs["MessageBody"])
+        self.assertEqual(body, {"instructionId": FIXTURE["csi"]["instructionId"]})
+
+    def test_enqueue_failure_keeps_instruction(self):
+        sqs = mock.Mock()
+        sqs.send_message.side_effect = RuntimeError("sqs down")
+        self.assertEqual(self._post(sqs)["stage"], "FAILED")
+
+    def test_replay_keeps_known_stage_and_skips_settled(self):
+        sqs = mock.Mock()
+        self.assertEqual(self._post(sqs, {**self.created, "stage": "STAGED"})["stage"], "STAGED")
+        sqs.reset_mock()
+        self.assertNotIn("stage", self._post(sqs, {**self.created, "status": "CONFIRMED"}))
+        sqs.send_message.assert_not_called()
+
+
+class StageWorkerTest(unittest.TestCase):
+    def setUp(self):
+        import importlib
+
+        _solana_env(SOLANA_STAGER_KEY_ID="stager")
+        self.worker = importlib.reload(importlib.import_module("solana_stage_worker"))
+        self.table = mock.Mock()
+        self.stager = mock.Mock()
+        self.worker._table, self.worker._stager = self.table, self.stager
+        self.iid = FIXTURE["csi"]["instructionId"]
+
+    def _event(self, *bodies):
+        return {"Records": [{"messageId": f"m{i}", "body": json.dumps(b)} for i, b in enumerate(bodies)]}
+
+    def _record(self, **over):
+        return {"Item": {"status": "PENDING", "instruction": FIXTURE["csi"], "signature": FIXTURE["signature"], **over}}
+
+    def test_stages_and_records_status(self):
+        self.table.get_item.return_value = self._record()
+        self.stager.ensure_staged.return_value = {"stage": "SUBMITTED", "stageTx": "sig"}
+        self.stager.is_staged.return_value = True
+        self.assertEqual(self.worker.handler(self._event({"instructionId": self.iid}), None), {"batchItemFailures": []})
+        values = self.table.update_item.call_args.kwargs["ExpressionAttributeValues"]
+        self.assertEqual((values[":s"], values[":t"]), ("STAGED", "sig"))
+
+    def test_unconfirmed_stage_is_retried(self):
+        self.table.get_item.return_value = self._record()
+        self.stager.ensure_staged.return_value = {"stage": "SUBMITTED", "stageTx": "sig"}
+        self.stager.is_staged.return_value = False
+        with mock.patch.object(self.worker, "CONFIRM_TIMEOUT_S", 0), mock.patch.object(self.worker.time, "sleep"):
+            out = self.worker.handler(self._event({"instructionId": self.iid}), None)
+        self.assertEqual(out, {"batchItemFailures": [{"itemIdentifier": "m0"}]})
+
+    def test_untrusted_messages_are_ignored(self):
+        self.table.get_item.side_effect = [{}, self._record(status="CONFIRMED"), self._record(
+            instruction={**FIXTURE["csi"], "chainId": 11155111})]
+        out = self.worker.handler(
+            self._event({"instructionId": "nope"}, {"instructionId": "0x" + "ab" * 32},
+                        {"instructionId": self.iid}, {"instructionId": self.iid}),
+            None,
         )
-        app = importlib.reload(importlib.import_module("app"))
-        try:
-            created = {"status": "PENDING", "instruction": FIXTURE["csi"], "signature": FIXTURE["signature"]}
-            broken = mock.Mock()
-            broken.ensure_staged.side_effect = RuntimeError("rpc down")
-            with mock.patch.object(app, "_create_solana_instruction", return_value=dict(created)), mock.patch.object(
-                app, "_get_stager", return_value=broken
-            ):
-                self.assertEqual(app._post_messages_solana({})["stage"], "FAILED")
-            ok = mock.Mock()
-            ok.ensure_staged.return_value = {"stage": "SUBMITTED", "stageTx": "sig"}
-            with mock.patch.object(app, "_create_solana_instruction", return_value=dict(created)), mock.patch.object(
-                app, "_get_stager", return_value=ok
-            ):
-                self.assertEqual(app._post_messages_solana({})["stageTx"], "sig")
-        finally:
-            os.environ["SOLANA_STAGER_KEY_ID"] = ""
-            importlib.reload(app)
+        self.assertEqual(out, {"batchItemFailures": []})
+        self.stager.ensure_staged.assert_not_called()
+
+    def test_rpc_failure_reports_only_that_message(self):
+        self.table.get_item.return_value = self._record()
+        self.stager.ensure_staged.side_effect = [RuntimeError("rpc down"), {"stage": "STAGED"}]
+        out = self.worker.handler(self._event({"instructionId": self.iid}, {"instructionId": self.iid}), None)
+        self.assertEqual(out, {"batchItemFailures": [{"itemIdentifier": "m0"}]})
 
 
 if __name__ == "__main__":

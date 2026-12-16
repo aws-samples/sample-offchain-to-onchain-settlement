@@ -43,8 +43,7 @@ ALLOWED_CHAIN_ID = os.environ.get("ALLOWED_CHAIN_ID")
 # Optional Solana network. When both are unset, behavior is EVM-only as before.
 SOLANA_CHAIN_ID = os.environ.get("SOLANA_CHAIN_ID") or None
 SOLANA_PROGRAM_ID = os.environ.get("SOLANA_PROGRAM_ID") or None
-SOLANA_STAGER_KEY_ID = os.environ.get("SOLANA_STAGER_KEY_ID") or None
-SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL") or "https://api.devnet.solana.com"
+SOLANA_STAGE_QUEUE_URL = os.environ.get("SOLANA_STAGE_QUEUE_URL") or None
 
 if not (INSTRUCTIONS_TABLE and IDEMPOTENCY_TABLE and AUDIT_TABLE and RAW_BUCKET and KMS_KEY_ID):
     raise RuntimeError("Missing required environment variables for AWS integration")
@@ -170,6 +169,8 @@ def _record_to_response(record: Dict[str, Any]) -> Dict[str, Any]:
         "messageDigest": record["messageDigest"],
         "signer": record.get("signer"),
         "txHash": last_status.get("txHash") if isinstance(last_status, dict) else None,
+        # Solana only (set by the stage worker); EVM records never have it.
+        **({"stage": record["stage"], "stageTx": record.get("stageTx")} if record.get("stage") else {}),
     }
 
 
@@ -199,27 +200,31 @@ def _parse_times(payload: Dict[str, Any]) -> Tuple[int, int]:
 
 def _post_messages_solana(payload: Dict[str, Any]) -> Dict[str, Any]:
     response = _create_solana_instruction(payload)
-    # Stage on-chain (the CRE report only carries the instruction ID). Runs on
-    # replays too, so re-POSTing the same message retries a failed stage.
-    if SOLANA_STAGER_KEY_ID and response.get("status") == "PENDING":
+    # Staging on-chain (the CRE report only carries the instruction ID) is done
+    # by the SQS-fed stage worker, so this request never waits on Solana.
+    # Enqueued on replays too: the worker is idempotent.
+    if SOLANA_STAGE_QUEUE_URL and response.get("status") == "PENDING":
         try:
-            response.update(_get_stager().ensure_staged(response["instruction"], response["signature"]))
-        except Exception as exc:  # instruction is persisted; staging is retryable
-            print(json.dumps({"msg": "solana stage failed", "instructionId": response["instruction"]["instructionId"], "error": str(exc)}))
+            _get_sqs().send_message(
+                QueueUrl=SOLANA_STAGE_QUEUE_URL,
+                MessageBody=json.dumps({"instructionId": response["instruction"]["instructionId"]}),
+            )
+            if response.get("stage") not in ("STAGED", "SETTLED"):
+                response["stage"] = "QUEUED"
+        except Exception as exc:  # instruction is persisted; re-POST retries the enqueue
+            print(json.dumps({"msg": "solana enqueue failed", "instructionId": response["instruction"]["instructionId"], "error": str(exc)}))
             response["stage"] = "FAILED"
     return response
 
 
-_stager = None
+_sqs = None
 
 
-def _get_stager():
-    global _stager
-    if _stager is None:
-        from solana_stager import SolanaStager
-
-        _stager = SolanaStager(SOLANA_STAGER_KEY_ID, SOLANA_RPC_URL, SOLANA_PROGRAM_ID)
-    return _stager
+def _get_sqs():
+    global _sqs
+    if _sqs is None:
+        _sqs = boto3.client("sqs")
+    return _sqs
 
 
 def _create_solana_instruction(payload: Dict[str, Any]) -> Dict[str, Any]:

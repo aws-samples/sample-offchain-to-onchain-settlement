@@ -1,7 +1,7 @@
 """Stages KMS-signed Solana CSIs on-chain (see non-evm-deployments/solana).
 
 A CSI + signature (298 bytes) does not fit in a CRE Solana report, so the
-Lambda stores it in the program's Staged PDA with a `stage` transaction. The
+stage worker Lambda (solana_stage_worker.py, fed by SQS) stores it in the program's Staged PDA with a `stage` transaction. The
 fee payer is an AWS KMS Ed25519 key (ECC_NIST_EDWARDS25519): no private key
 exists outside KMS. Staging moves no value; the program re-verifies the
 secp256k1 CSI signature, and only a CRE report can settle.
@@ -137,6 +137,9 @@ class SolanaStager:
         info = self._rpc("getAccountInfo", [b58encode(address), {"encoding": "base64", "commitment": "confirmed"}])
         value = info.get("value")
         return bool(value) and value.get("owner") == b58encode(self._program_id)
+
+    def is_staged(self, instruction_id_hex: str) -> bool:
+        return self._program_owned(staged_address(self._program_id, instruction_id_hex))
 
     def ensure_staged(self, instruction: Dict, signature_hex: str) -> Dict[str, str]:
         """Idempotent: no-op if already staged or settled. Returns {"stage": state, "stageTx": sig?}."""
