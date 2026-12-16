@@ -225,7 +225,7 @@ Some consequences of running the checks again at settlement:
   [`aws/solana_csi.py`](../../aws/solana_csi.py).
 - **Amounts.** SPL amounts are `u64`, and the API rejects anything larger.
 - **Rent.**
-  - The stager pays about 0.003 SOL per staged CSI. Settlement moves that rent into the vault,
+  - The stager pays about 0.0011 SOL of rent per staged CSI (plus a 0.000005 SOL fee). Settlement moves that rent into the vault,
     which pays for `Executed` accounts.
   - Keep the vault and the stager funded (`VAULT_FUNDING_SOL`, `STAGER_FUNDING_SOL`). An empty
     stager makes staging fail, which triggers the DLQ alarm.
