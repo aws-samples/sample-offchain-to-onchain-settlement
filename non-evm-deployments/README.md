@@ -7,5 +7,3 @@ receiver program and its own Chainlink CRE workflow.
 | Network | Folder | Status |
 |---------|--------|--------|
 | Solana Devnet | [`solana/`](solana/) | Anchor program + CRE workflow |
-
-The Ethereum Sepolia deployment at the repository root is unchanged.
