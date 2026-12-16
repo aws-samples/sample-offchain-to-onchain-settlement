@@ -1,24 +1,30 @@
 #!/bin/bash
-# Deploys the Solana Devnet settlement network alongside the existing EVM deployment.
-# Prereq: root ./scripts/deploy.sh has run (AWS stack + KMS_SIGNER in root .env).
+# Deploys the Solana Devnet settlement network. Works on its own or alongside the EVM
+# deployment (root ./scripts/deploy.sh), in either order. Existing EVM settings in the
+# root .env (SETTLEMENT_CONSUMER, CHAIN_ID, ...) are always passed through unchanged.
 set -e
 
 SOL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT_DIR="$(cd "$SOL_DIR/../.." && pwd)"
 cd "$SOL_DIR"
 
-for c in anchor solana node npm aws cdk; do
+for c in anchor solana node npm aws cdk python3; do
   command -v $c >/dev/null 2>&1 || { echo "$c is required"; exit 1; }
 done
 
-[ -f "$ROOT_DIR/.env" ] || { echo "Run ./scripts/deploy.sh at the repo root first"; exit 1; }
+# Solana-only: create the root .env from its sample with PRIVATE_KEY blank, so a later
+# root ./scripts/deploy.sh still stops and asks for the Ethereum deployer key.
+if [ ! -f "$ROOT_DIR/.env" ]; then
+  sed 's/^PRIVATE_KEY=.*/PRIVATE_KEY=/' "$ROOT_DIR/.env-sample" > "$ROOT_DIR/.env"
+  chmod 600 "$ROOT_DIR/.env"
+  echo "Created root .env (Ethereum settings unset; Solana-only deployment)"
+fi
 if [ ! -f .env ]; then
   cp .env-sample .env
   echo "Created $SOL_DIR/.env from .env-sample - review it and re-run"
   exit 1
 fi
 set -a; source "$ROOT_DIR/.env"; source .env; set +a
-[ -n "$KMS_SIGNER" ] || { echo "KMS_SIGNER missing in root .env (run root deploy first)"; exit 1; }
 SOLANA_KEYPAIR="${SOLANA_KEYPAIR/#\~/$HOME}"
 REGION=${AWS_REGION:-us-east-1}
 
@@ -29,6 +35,25 @@ stack_output() {
   aws cloudformation describe-stacks --stack-name SettlementStack \
     --query "Stacks[0].Outputs[?OutputKey==\`$1\`].OutputValue" --output text --region $REGION
 }
+
+# KMS_SIGNER (the CSI signer the program will trust) comes from the AWS stack. If the root
+# deploy hasn't run, deploy the stack first, exactly as the root script's step 1 does.
+if [ -z "$KMS_SIGNER" ]; then
+  echo "=== Step 0/4: AWS stack + KMS signer address ==="
+  if ! aws cloudformation describe-stacks --stack-name SettlementStack --region $REGION >/dev/null 2>&1; then
+    (cd "$ROOT_DIR/infra" && pip install -q -r requirements.txt && { cdk bootstrap --quiet 2>/dev/null || true; } && \
+      cdk deploy \
+        -c verifyingContract=${SETTLEMENT_CONSUMER:-0x0000000000000000000000000000000000000000} \
+        -c chainId=${CHAIN_ID:-11155111} \
+        -c solanaChainId=${SOLANA_CHAIN_ID:-} -c solanaProgramId=${SOLANA_PROGRAM_ID:-} \
+        --require-approval never)
+  fi
+  pip install -q -r "$ROOT_DIR/aws/requirements.txt"
+  KMS_SIGNER=$(cd "$ROOT_DIR" && PYTHONPATH=. python3 scripts/kms_signer_address.py \
+    --key-id "$(stack_output KmsKeyId)" --region $REGION)
+  export KMS_SIGNER; upsert_env "$ROOT_DIR/.env" KMS_SIGNER "$KMS_SIGNER"
+  echo "KMS_SIGNER=$KMS_SIGNER"
+fi
 
 echo "=== Step 1/4: Build + deploy Anchor program to devnet ==="
 npm ci --no-audit --no-fund

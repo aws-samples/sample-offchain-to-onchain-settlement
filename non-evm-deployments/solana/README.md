@@ -67,8 +67,8 @@ The trust model doesn't change:
 
 ### 1. Prerequisites
 
-- The root deployment has run (`./scripts/deploy.sh` at the repo root), so `KMS_SIGNER` is in
-  the root `.env`.
+- AWS credentials and the AWS CDK CLI, plus Python 3. The Ethereum deployment is **not**
+  required: you can deploy Solana on its own, or before or after Ethereum.
 - Rust, the [Agave/Solana CLI](https://docs.anza.xyz/cli/install) and
   [Anchor 0.31.1](https://www.anchor-lang.com/docs/installation).
 - Node.js 20+ and Go 1.25.3+.
@@ -88,6 +88,11 @@ cp .env-sample .env        # review the values; set CRE_SOLANA_PRIVATE_KEY for s
 
 The script:
 
+0. If the root `.env` has no `KMS_SIGNER` (Ethereum not deployed yet):
+   - deploys the AWS stack, if it doesn't exist
+   - derives `KMS_SIGNER` from the stack's KMS key and saves it
+   - creates the root `.env` from `.env-sample` if it's missing, leaving `PRIVATE_KEY` blank so
+     a later Ethereum deploy still asks for it
 1. Builds the program and deploys it to devnet.
 2. Initializes it with the KMS signer and the CRE forwarder.
 3. Funds the rent vault and creates a Token-2022 mint plus token accounts for
@@ -99,6 +104,9 @@ The script:
    `cre/settlement-workflow/config.*.json`).
 
 It is safe to re-run. An existing config is kept, and the program is upgraded in place.
+
+To add Ethereum later, set `PRIVATE_KEY` in the root `.env` and run the root
+`./scripts/deploy.sh`. It reuses the same stack and keeps the Solana settings.
 
 ### 3. Send an instruction
 
