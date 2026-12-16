@@ -6,7 +6,6 @@ import * as anchor from "@coral-xyz/anchor";
 import {
   ExtensionType,
   TOKEN_2022_PROGRAM_ID,
-  createAssociatedTokenAccountIdempotent,
   createInitializeMintInstruction,
   createInitializePermanentDelegateInstruction,
   getMintLen,
@@ -105,10 +104,7 @@ async function main() {
     console.error(`Created Token-2022 mint ${mint.toBase58()}`);
   }
 
-  // Parties must hold a token account for the mint before settlement (the receiver has no payer).
-  for (const owner of (process.env.SOLANA_DEMO_OWNERS || payer.publicKey.toBase58()).split(",").filter(Boolean)) {
-    await createAssociatedTokenAccountIdempotent(connection, payer, mint, new PublicKey(owner.trim()), {}, TOKEN_2022_PROGRAM_ID);
-  }
+  // Recipient token accounts are created on demand by the AWS stage worker (aws/solana_stager.py).
 
   const out = {
     SOLANA_PROGRAM_ID: programId.toBase58(),

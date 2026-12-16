@@ -99,8 +99,7 @@ The script:
      a later Ethereum deploy still asks for it
 1. Builds the program and deploys it to devnet.
 2. Initializes it with the KMS signer and the CRE forwarder.
-3. Funds the rent vault and creates a Token-2022 mint plus token accounts for
-   `SOLANA_DEMO_OWNERS` (default: your wallet).
+3. Funds the rent vault and creates a Token-2022 mint.
 4. Redeploys the AWS stack with Solana enabled (the EVM settings are kept). This also creates
    the Ed25519 stager key.
 5. Funds the stager key's address with `STAGER_FUNDING_SOL`.
@@ -140,8 +139,9 @@ curl -s -X POST "${API_BASE}messages" -H "x-api-key: $AWS_API_KEY_VALUE" -H "Con
 EOF
 ```
 
-The deploy script creates a token account for each `SOLANA_DEMO_OWNERS` wallet (default: your
-deployer wallet), and the recipient must have one. For an unused party, use `1111…1111`, the
+`toParty` can be any wallet, as on Ethereum. On Solana tokens live in a per-wallet *token
+account*, and the stage worker creates the recipient's account if it doesn't exist yet. The
+stager pays about 0.002 SOL rent the first time. For an unused party, use `1111…1111`, the
 Solana equivalent of the zero address.
 
 The response's `stage` field shows the staging status. The worker records later changes, which
@@ -246,7 +246,9 @@ Some consequences of running the checks again at settlement:
   - The deploy script uses a Token-2022 mint with a permanent delegate. That way the program can
     burn from any holder, like the EVM `Token`. With classic SPL Token, holders must `approve` the
     `authority` PDA instead.
-  - Token accounts must already exist and must satisfy `owner == party` and `mint == asset`.
+  - The program requires token accounts with `owner == party` and `mint == asset`. The stage
+    worker creates the recipient's account when it's missing. An account being burned from
+    already exists, because it holds the tokens.
 - **Admin.**
   - Only the program's upgrade authority can initialize it, which prevents front-running.
   - After that, `admin` manages `add_signer`, `remove_signer`, `set_admin` and

@@ -13,13 +13,18 @@ import hashlib
 import json
 import struct
 import urllib.request
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import boto3
 
 from solana_csi import b58decode, b58encode
 
 SYSTEM_PROGRAM = bytes(32)
+ATA_PROGRAM = b58decode("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+TOKEN_PROGRAMS = {
+    b58decode("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),  # SPL Token
+    b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"),  # Token-2022
+}
 INTENTS = {"MINT_ONLY": 0, "BURN_AND_MINT": 1, "BURN_ONLY": 2}
 STAGE_DISCRIMINATOR = hashlib.sha256(b"global:stage").digest()[:8]
 
@@ -86,19 +91,76 @@ def encode_stage_args(instruction: Dict, signature_hex: str) -> bytes:
     )
 
 
-def build_stage_message(payer: bytes, program_id: bytes, instruction: Dict, signature_hex: str, blockhash: bytes) -> bytes:
-    """Legacy message for `stage`. Account order matches `Stage` in lib.rs."""
+# An instruction: (program_id, [(pubkey, is_signer, is_writable), ...], data)
+Ix = Tuple[bytes, List[Tuple[bytes, bool, bool]], bytes]
+
+
+def compile_message(payer: bytes, instructions: List[Ix], blockhash: bytes) -> bytes:
+    """Legacy message with payer as the only signer. Keys are deduplicated (flags merged) and
+    ordered as the runtime requires: signer+writable, writable, readonly."""
+    flags: Dict[bytes, List[bool]] = {payer: [True, True]}
+    for program, metas, _ in instructions:
+        for key, signer, writable in metas:
+            f = flags.setdefault(key, [False, False])
+            f[0], f[1] = f[0] or signer, f[1] or writable
+        flags.setdefault(program, [False, False])
+    if any(signer for k, (signer, _) in flags.items() if k != payer):
+        raise ValueError("only the payer may sign")
+    rest = [k for k in flags if k != payer]
+    keys = [payer] + [k for k in rest if flags[k][1]] + [k for k in rest if not flags[k][1]]
+    index = {k: i for i, k in enumerate(keys)}
+    readonly_unsigned = sum(1 for k in rest if not flags[k][1])
+    out = bytes([1, 0, readonly_unsigned]) + _shortvec(len(keys)) + b"".join(keys) + blockhash
+    out += _shortvec(len(instructions))
+    for program, metas, data in instructions:
+        out += bytes([index[program]]) + _shortvec(len(metas)) + bytes(index[k] for k, _, _ in metas)
+        out += _shortvec(len(data)) + data
+    return out
+
+
+def associated_token_address(owner: bytes, mint: bytes, token_program: bytes) -> bytes:
+    return find_program_address([owner, token_program, mint], ATA_PROGRAM)[0]
+
+
+def create_ata_idempotent(payer: bytes, owner: bytes, mint: bytes, token_program: bytes) -> Ix:
+    """Associated Token Account `CreateIdempotent`: no-op if the account already exists."""
+    ata = associated_token_address(owner, mint, token_program)
+    metas = [
+        (payer, True, True),
+        (ata, False, True),
+        (owner, False, False),
+        (mint, False, False),
+        (SYSTEM_PROGRAM, False, False),
+        (token_program, False, False),
+    ]
+    return ATA_PROGRAM, metas, bytes([1])
+
+
+def build_stage_message(
+    payer: bytes,
+    program_id: bytes,
+    instruction: Dict,
+    signature_hex: str,
+    blockhash: bytes,
+    token_program: Optional[bytes] = None,
+) -> bytes:
+    """`stage` (account order matches `Stage` in lib.rs). With `token_program`, the recipient's
+    token account is created first if missing, so any wallet can receive (as on EVM)."""
     instruction_id = _hex(instruction["instructionId"], 32, "instructionId")
     config, _ = find_program_address([b"config"], program_id)
     staged, _ = find_program_address([b"staged", instruction_id], program_id)
     executed, _ = find_program_address([b"executed", instruction_id], program_id)
-    # Keys sorted as the runtime requires: writable signer, writable, readonly.
-    keys = [payer, staged, config, executed, SYSTEM_PROGRAM, program_id]
-    header = bytes([1, 0, 4])  # 1 signature, 0 readonly signed, 4 readonly unsigned
-    ix_accounts = bytes([0, 2, 1, 3, 4])  # payer, config, staged, executed, system_program
-    data = STAGE_DISCRIMINATOR + encode_stage_args(instruction, signature_hex)
-    ix = bytes([5]) + _shortvec(len(ix_accounts)) + ix_accounts + _shortvec(len(data)) + data
-    return header + _shortvec(len(keys)) + b"".join(keys) + blockhash + _shortvec(1) + ix
+    stage_ix: Ix = (
+        program_id,
+        [(payer, True, True), (config, False, False), (staged, False, True), (executed, False, False),
+         (SYSTEM_PROGRAM, False, False)],
+        STAGE_DISCRIMINATOR + encode_stage_args(instruction, signature_hex),
+    )
+    instructions = [stage_ix]
+    to_party = b58decode(instruction["toParty"])
+    if token_program and instruction["intent"] != "BURN_ONLY" and to_party != SYSTEM_PROGRAM:
+        instructions.insert(0, create_ata_idempotent(payer, to_party, b58decode(instruction["asset"]), token_program))
+    return compile_message(payer, instructions, blockhash)
 
 
 def staged_address(program_id: bytes, instruction_id_hex: str) -> bytes:
@@ -116,6 +178,7 @@ class SolanaStager:
         self._program_id = b58decode(program_id)
         self._kms = kms_client or boto3.client("kms")
         self._payer = None
+        self._token_programs: Dict[bytes, Optional[bytes]] = {}
 
     @property
     def payer(self) -> bytes:
@@ -138,6 +201,14 @@ class SolanaStager:
         value = info.get("value")
         return bool(value) and value.get("owner") == b58encode(self._program_id)
 
+    def token_program_for(self, mint: bytes) -> Optional[bytes]:
+        """The mint's owning token program, or None if it isn't a token mint."""
+        if mint not in self._token_programs:
+            value = self._rpc("getAccountInfo", [b58encode(mint), {"encoding": "base64", "commitment": "confirmed"}])["value"]
+            owner = b58decode(value["owner"]) if value else None
+            self._token_programs[mint] = owner if owner in TOKEN_PROGRAMS else None
+        return self._token_programs[mint]
+
     def is_staged(self, instruction_id_hex: str) -> bool:
         return self._program_owned(staged_address(self._program_id, instruction_id_hex))
 
@@ -150,7 +221,10 @@ class SolanaStager:
             return {"stage": "STAGED"}
 
         blockhash = self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]["blockhash"]
-        message = build_stage_message(self.payer, self._program_id, instruction, signature_hex, b58decode(blockhash))
+        token_program = self.token_program_for(b58decode(instruction["asset"]))
+        message = build_stage_message(
+            self.payer, self._program_id, instruction, signature_hex, b58decode(blockhash), token_program
+        )
         sig = self._kms.sign(
             KeyId=self._key_id, Message=message, MessageType="RAW", SigningAlgorithm="ED25519_SHA_512"
         )["Signature"]

@@ -54,6 +54,33 @@ class StageEncodingTest(unittest.TestCase):
         self.assertEqual(data[:8], solana_stager.STAGE_DISCRIMINATOR)
         self.assertLess(len(msg) + 65, 1232)  # fits a Solana tx
 
+    def test_creates_recipient_token_account_first(self):
+        payer = bytes(range(32))
+        token_2022 = b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        plain = build_stage_message(payer, PROGRAM, FIXTURE["csi"], FIXTURE["signature"], bytes(32))
+        msg = build_stage_message(payer, PROGRAM, FIXTURE["csi"], FIXTURE["signature"], bytes(32), token_2022)
+        n_keys = msg[3]
+        keys = [msg[4 + 32 * i : 36 + 32 * i] for i in range(n_keys)]
+        ata = solana_stager.associated_token_address(b58decode(FIXTURE["csi"]["toParty"]), b58decode(FIXTURE["csi"]["asset"]), token_2022)
+        self.assertEqual(msg[:3], bytes([1, 0, n_keys - 3]))  # payer, staged, ATA are the writable keys
+        staged = find_program_address([b"staged", bytes.fromhex(FIXTURE["csi"]["instructionId"][2:])], PROGRAM)[0]
+        self.assertEqual(set(keys[1:3]), {staged, ata})
+        self.assertIn(solana_stager.ATA_PROGRAM, keys)
+        body = msg[4 + 32 * n_keys + 32 :]
+        self.assertEqual(body[0], 2)  # two instructions
+        self.assertEqual(keys[body[1]], solana_stager.ATA_PROGRAM)  # ATA CreateIdempotent runs first
+        self.assertTrue(msg.endswith(plain[-(8 + 298):]))  # stage data unchanged
+        self.assertLess(len(msg) + 65, 1232)
+
+    def test_no_token_account_for_burn_only(self):
+        payer = bytes(range(32))
+        token_2022 = b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        burn = {**FIXTURE["csi"], "intent": "BURN_ONLY"}
+        self.assertEqual(
+            build_stage_message(payer, PROGRAM, burn, FIXTURE["signature"], bytes(32), token_2022),
+            build_stage_message(payer, PROGRAM, burn, FIXTURE["signature"], bytes(32)),
+        )
+
 
 class FakeKms:
     def __init__(self):
@@ -72,14 +99,14 @@ class FakeKms:
 
 @unittest.skipIf(Ed25519PrivateKey is None, "cryptography not installed")
 class StagerTest(unittest.TestCase):
-    def _stager(self, accounts):
+    def _stager(self, accounts, mint_owner=None):
         kms = FakeKms()
         stager = SolanaStager("key", "https://rpc.invalid", FIXTURE["programId"], kms_client=kms)
         sent = []
 
         def rpc(method, params):
             if method == "getAccountInfo":
-                owner = accounts.get(params[0])
+                owner = mint_owner if params[0] == FIXTURE["csi"]["asset"] else accounts.get(params[0])
                 return {"value": {"owner": owner} if owner else None}
             if method == "getLatestBlockhash":
                 return {"value": {"blockhash": b58encode(bytes([7]) * 32)}}
@@ -101,6 +128,13 @@ class StagerTest(unittest.TestCase):
         self.assertEqual(message, kms.signed[0])
         Ed25519PublicKey.from_public_bytes(stager.payer).verify(sig, message)  # valid Solana signature
         self.assertEqual(message[4:36], stager.payer)  # KMS key is the fee payer
+
+    def test_stage_tx_includes_token_account_for_token_mint(self):
+        stager, kms, sent = self._stager({}, mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        stager.ensure_staged(FIXTURE["csi"], FIXTURE["signature"])
+        message = sent[0][65:]
+        self.assertIn(solana_stager.ATA_PROGRAM, [message[4 + 32 * i : 36 + 32 * i] for i in range(message[3])])
+        Ed25519PublicKey.from_public_bytes(stager.payer).verify(sent[0][1:65], message)
 
     def test_idempotent_when_staged_or_settled(self):
         iid = FIXTURE["csi"]["instructionId"]
