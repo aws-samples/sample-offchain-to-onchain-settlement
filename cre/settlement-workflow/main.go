@@ -144,8 +144,14 @@ func InitWorkflow(config *Config, logger *slog.Logger, secretsProvider cre.Secre
 }
 
 func fetchPending(config *Config, logger *slog.Logger, sendRequester *http.SendRequester, apiKey string) (*PendingResponse, error) {
+	url := strings.TrimRight(config.AwsApiBase, "/") + "/instructions/pending"
+	if config.ChainId != 0 {
+		// Only fetch this chain's instructions so other networks' (e.g. Solana)
+		// pending items are not marked FAILED/UNSUPPORTED_CHAIN here.
+		url += fmt.Sprintf("?chainId=%d", config.ChainId)
+	}
 	req := &http.Request{
-		Url:    strings.TrimRight(config.AwsApiBase, "/") + "/instructions/pending",
+		Url:    url,
 		Method: "GET",
 		Headers: map[string]string{
 			"X-API-Key": apiKey,

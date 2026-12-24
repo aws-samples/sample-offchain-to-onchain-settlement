@@ -1,0 +1,29 @@
+[package]
+name = "settlement"
+version = "0.1.0"
+description = "CSI settlement receiver for Chainlink CRE on Solana"
+edition = "2021"
+license = "MIT-0"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "settlement"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+# cfgs referenced by the anchor 0.31 #[program] macro
+custom-heap = []
+custom-panic = []
+anchor-debug = []
+
+[dependencies]
+anchor-lang = "0.31.1"
+anchor-spl = { version = "0.31.1", default-features = false, features = ["token", "token_2022"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

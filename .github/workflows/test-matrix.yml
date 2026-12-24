@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [solidity-unit, python-unit, e2e-smoke]
+        suite: [solidity-unit, python-unit, e2e-smoke, solana-program, solana-cre]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,3 +36,40 @@ jobs:
       - name: Run end-to-end happy path smoke test
         if: matrix.suite == 'e2e-smoke'
         run: forge test --match-test test_end_to_end_happy_path_smoke -vv
+      - name: Setup Go (Solana CRE workflow)
+        if: matrix.suite == 'solana-cre'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: non-evm-deployments/solana/cre/go.mod
+      - name: Run Solana CRE workflow tests + wasm build
+        if: matrix.suite == 'solana-cre'
+        working-directory: non-evm-deployments/solana/cre
+        run: |
+          go test ./...
+          GOOS=wasip1 GOARCH=wasm go build -o /tmp/settlement-solana.wasm ./settlement-workflow
+      - name: Setup Rust
+        if: matrix.suite == 'solana-program'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Node
+        if: matrix.suite == 'solana-program'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install Solana (Agave) CLI + Anchor 0.31.1
+        if: matrix.suite == 'solana-program'
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+          cargo install --git https://github.com/coral-xyz/anchor --tag v0.31.1 anchor-cli --locked
+      - name: Run Anchor program tests (local validator)
+        if: matrix.suite == 'solana-program'
+        working-directory: non-evm-deployments/solana
+        run: |
+          solana-keygen new --no-bip39-passphrase --silent --force -o ~/.config/solana/id.json
+          npm ci --no-audit --no-fund
+          cargo test -p settlement
+          anchor build   # creates target/deploy/settlement-keypair.json
+          anchor keys sync
+          PROGRAM_ID=$(solana-keygen pubkey target/deploy/settlement-keypair.json)
+          sed -i "s/^settlement = \".*\"/settlement = \"$PROGRAM_ID\"/" Anchor.toml
+          anchor test
