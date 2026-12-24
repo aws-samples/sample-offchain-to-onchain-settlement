@@ -1,7 +1,7 @@
 # Solana Devnet Settlement
 
-This adds **Solana Devnet** as a second settlement network, alongside Ethereum Sepolia. The flow
-is the same:
+This deploys the settlement system on **Solana Devnet**. It uses the same flow as the EVM
+deployment (Ethereum Sepolia by default, or any EVM chain the contracts are deployed to):
 
 1. AWS turns an off-chain message into a **Canonical Settlement Instruction (CSI)**.
 2. AWS KMS signs it.
@@ -180,9 +180,9 @@ The default forwarder in `.env-sample` is CRE's **simulator mock forwarder**. Be
 
 ## Reference
 
-### Ethereum vs Solana
+### EVM vs Solana
 
-| Concern | Ethereum (Sepolia) | Solana (Devnet) |
+| Concern | EVM | Solana (Devnet) |
 |---|---|---|
 | Receiver | `SettlementConsumer.onReport` | `settlement::on_report`, called by the keystone-forwarder |
 | Report payload | CSI + signature | 32-byte `instructionId` (CSI staged beforehand) |
